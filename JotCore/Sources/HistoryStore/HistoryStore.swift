@@ -13,13 +13,10 @@
 // limitations under the License.
 
 import Foundation
-import GRDB
 
 /// Queryable index over the session folders (which remain the source of truth —
 /// meta.json per folder). The DB makes History fast to search and stats cheap.
-public struct DictationRecord: Codable, Equatable, Identifiable, FetchableRecord, PersistableRecord, Sendable {
-    public static let databaseTableName = "dictation"
-
+public struct DictationRecord: Codable, Equatable, Identifiable, Sendable {
     public var id: String
     public var folder: String
     public var startedAt: Date
@@ -55,6 +52,21 @@ public struct DictationRecord: Codable, Equatable, Identifiable, FetchableRecord
         self.errorMessage = meta.errorMessage
         self.pipelineSeconds = meta.pipelineSeconds
     }
+
+    fileprivate init(row: SQLiteRow, parseDate: (String) -> Date) {
+        self.id = row.string(at: 0)
+        self.folder = row.string(at: 1)
+        self.startedAt = parseDate(row.string(at: 2))
+        self.status = row.string(at: 3)
+        self.targetAppName = row.optionalString(at: 4)
+        self.targetAppBundleID = row.optionalString(at: 5)
+        self.durationSeconds = row.optionalDouble(at: 6)
+        self.rawTranscript = row.optionalString(at: 7)
+        self.cleanedTranscript = row.optionalString(at: 8)
+        self.errorCode = row.optionalString(at: 9)
+        self.errorMessage = row.optionalString(at: 10)
+        self.pipelineSeconds = row.optionalDouble(at: 11)
+    }
 }
 
 public extension Notification.Name {
@@ -64,7 +76,23 @@ public extension Notification.Name {
 }
 
 public final class HistoryStore: @unchecked Sendable {
-    private let queue: DatabaseQueue
+    private static let selectColumns = """
+        id, folder, startedAt, status, targetAppName, targetAppBundleID,
+        durationSeconds, rawTranscript, cleanedTranscript, errorCode,
+        errorMessage, pipelineSeconds
+        """
+
+    private static let visibleFilter = """
+        (rawTranscript IS NOT NULL OR cleanedTranscript IS NOT NULL
+         OR status IN ('failed','queuedForRetry')
+         OR (status = 'cancelled' AND durationSeconds >= 10))
+        AND status != 'silent'
+        """
+
+    private let dbQueue = DispatchQueue(label: "com.ulfschulze.jot.history.db")
+    private let connection: SQLiteConnection
+    private let dateFormatter: DateFormatter
+    private let fallbackDateFormatter: DateFormatter
 
     private static func notifyChanged() {
         NotificationCenter.default.post(name: .gtHistoryDidChange, object: nil)
@@ -74,36 +102,53 @@ public final class HistoryStore: @unchecked Sendable {
         try FileManager.default.createDirectory(
             at: databaseURL.deletingLastPathComponent(), withIntermediateDirectories: true
         )
-        queue = try Self.openOrRecreate(at: databaseURL)
+        self.dateFormatter = Self.makeUTCFormatter("yyyy-MM-dd HH:mm:ss.SSS")
+        self.fallbackDateFormatter = Self.makeUTCFormatter("yyyy-MM-dd HH:mm:ss")
+        self.connection = try Self.openOrRecreate(at: databaseURL)
         try migrate()
+    }
+
+    private static func makeUTCFormatter(_ format: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = format
+        return formatter
     }
 
     /// A corrupt index must not disable history/recovery forever — the folders
     /// are the source of truth, so quarantine and rebuild (audit L6).
-    private static var configuration: Configuration {
-        var config = Configuration()
-        // WAL + NORMAL: the folders are the source of truth and reindex() rebuilds
-        // the index from them, so a rollback journal's per-write fsync buys
-        // nothing but launch stalls (17.6ms → 4.9ms measured on 47 sessions).
-        config.prepareDatabase { db in
-            try db.execute(sql: "PRAGMA journal_mode = WAL")
-            try db.execute(sql: "PRAGMA synchronous = NORMAL")
-        }
-        return config
+    private static func configure(_ db: SQLiteConnection) throws {
+        // WAL + NORMAL: folders are the source of truth and reindex() rebuilds
+        // the index from them, avoiding rollback-journal fsync stalls on launch.
+        try db.execute("PRAGMA busy_timeout = 5000")
+        try db.execute("PRAGMA journal_mode = WAL")
+        try db.execute("PRAGMA synchronous = NORMAL")
+        _ = try db.query("PRAGMA schema_version") { $0.string(at: 0) }
     }
 
-    private static func openOrRecreate(at databaseURL: URL) throws -> DatabaseQueue {
+    private static func openOrRecreate(at databaseURL: URL) throws -> SQLiteConnection {
         do {
-            let queue = try DatabaseQueue(path: databaseURL.path, configuration: configuration)
-            // Probe readability so corruption surfaces here, not at first query.
-            _ = try queue.read { db in try Int.fetchOne(db, sql: "PRAGMA schema_version") }
-            return queue
+            let db = try SQLiteConnection(path: databaseURL.path)
+            try configure(db)
+            return db
         } catch {
             Log.history.error("HistoryStore: open failed (\(error)) — quarantining and recreating index")
-            let quarantine = databaseURL.deletingPathExtension()
-                .appendingPathExtension("corrupt-\(Int(Date().timeIntervalSince1970)).sqlite")
-            try? FileManager.default.moveItem(at: databaseURL, to: quarantine)
-            return try DatabaseQueue(path: databaseURL.path, configuration: configuration)
+            quarantineCorruptFiles(at: databaseURL)
+            let db = try SQLiteConnection(path: databaseURL.path)
+            try configure(db)
+            return db
+        }
+    }
+
+    private static func quarantineCorruptFiles(at databaseURL: URL) {
+        let fm = FileManager.default
+        let quarantine = databaseURL.deletingPathExtension()
+            .appendingPathExtension("corrupt-\(Int(Date().timeIntervalSince1970)).sqlite")
+        try? fm.moveItem(at: databaseURL, to: quarantine)
+        for suffix in ["-wal", "-shm"] {
+            try? fm.removeItem(atPath: databaseURL.path + suffix)
         }
     }
 
@@ -112,28 +157,30 @@ public final class HistoryStore: @unchecked Sendable {
     }
 
     private func migrate() throws {
-        var migrator = DatabaseMigrator()
-        migrator.registerMigration("v1") { db in
-            try db.create(table: DictationRecord.databaseTableName) { t in
-                t.primaryKey("id", .text)
-                t.column("folder", .text).notNull()
-                t.column("startedAt", .datetime).notNull().indexed()
-                t.column("status", .text).notNull().indexed()
-                t.column("targetAppName", .text)
-                t.column("targetAppBundleID", .text)
-                t.column("durationSeconds", .double)
-                t.column("rawTranscript", .text)
-                t.column("cleanedTranscript", .text)
-                t.column("errorCode", .text)
-                t.column("pipelineSeconds", .double)
+        try dbQueue.sync {
+            try connection.execute("""
+                CREATE TABLE IF NOT EXISTS dictation (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    folder TEXT NOT NULL,
+                    startedAt DATETIME NOT NULL,
+                    status TEXT NOT NULL,
+                    targetAppName TEXT,
+                    targetAppBundleID TEXT,
+                    durationSeconds DOUBLE,
+                    rawTranscript TEXT,
+                    cleanedTranscript TEXT,
+                    errorCode TEXT,
+                    pipelineSeconds DOUBLE,
+                    errorMessage TEXT
+                )
+                """)
+            let columns = try connection.query("PRAGMA table_info(dictation)") { $0.string(at: 1) }
+            if !columns.contains("errorMessage") {
+                try connection.execute("ALTER TABLE dictation ADD COLUMN errorMessage TEXT")
             }
+            try connection.execute("CREATE INDEX IF NOT EXISTS dictation_on_startedAt ON dictation(startedAt)")
+            try connection.execute("CREATE INDEX IF NOT EXISTS dictation_on_status ON dictation(status)")
         }
-        migrator.registerMigration("v2-errorMessage") { db in
-            try db.alter(table: DictationRecord.databaseTableName) { t in
-                t.add(column: "errorMessage", .text)
-            }
-        }
-        try migrator.migrate(queue)
     }
 
     // MARK: - Writes
@@ -141,8 +188,12 @@ public final class HistoryStore: @unchecked Sendable {
     public func upsert(meta: SessionMeta, folder: URL) {
         let record = DictationRecord(meta: meta, folder: folder)
         do {
-            try queue.write { db in
-                try record.save(db)
+            try dbQueue.sync {
+                try connection.run("""
+                    INSERT OR REPLACE INTO dictation (
+                        \(Self.selectColumns)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, bindings: bindings(for: record))
             }
             Self.notifyChanged()
         } catch {
@@ -152,10 +203,10 @@ public final class HistoryStore: @unchecked Sendable {
 
     public func delete(id: String, removeFolder: Bool) {
         do {
-            let record = try queue.write { db -> DictationRecord? in
-                let record = try DictationRecord.fetchOne(db, key: id)
-                try DictationRecord.deleteOne(db, key: id)
-                return record
+            let record = try dbQueue.sync { () -> DictationRecord? in
+                let existing = try fetchRecords(whereClause: "id = ?", bindings: [.text(id)], orderBy: "startedAt DESC", limit: 1).first
+                try connection.run("DELETE FROM dictation WHERE id = ?", bindings: [.text(id)])
+                return existing
             }
             if removeFolder, let record {
                 try? FileManager.default.removeItem(at: record.folderURL)
@@ -168,26 +219,30 @@ public final class HistoryStore: @unchecked Sendable {
 
     public func deleteAll(removeFolders: Bool, sparing activeFolder: URL? = nil) {
         do {
-            _ = try queue.write { db in
-                try DictationRecord.deleteAll(db)
+            try dbQueue.sync {
+                try connection.run("DELETE FROM dictation")
             }
             Self.notifyChanged()
         } catch {
             Log.history.error("HistoryStore: deleteAll failed: \(error)")
         }
         if removeFolders {
-            // Sweep the DIRECTORY, not the query — the visible-records filter hides
-            // cancelled sessions whose audio would otherwise survive (audit #5).
-            // The live session's folder is spared (audit L7).
-            let folders = (try? FileManager.default.contentsOfDirectory(
-                at: FileLayout.recordingsRoot, includingPropertiesForKeys: nil
-            )) ?? []
-            for folder in folders where folder.hasDirectoryPath {
-                if let activeFolder, folder.standardizedFileURL == activeFolder.standardizedFileURL {
-                    continue
-                }
-                try? FileManager.default.removeItem(at: folder)
+            removeAllRecordingFolders(sparing: activeFolder)
+        }
+    }
+
+    private func removeAllRecordingFolders(sparing activeFolder: URL?) {
+        // Sweep the DIRECTORY, not the query — the visible-records filter hides
+        // cancelled sessions whose audio would otherwise survive (audit #5).
+        // The live session's folder is spared (audit L7).
+        let folders = (try? FileManager.default.contentsOfDirectory(
+            at: FileLayout.recordingsRoot, includingPropertiesForKeys: nil
+        )) ?? []
+        for folder in folders where folder.hasDirectoryPath {
+            if let activeFolder, folder.standardizedFileURL == activeFolder.standardizedFileURL {
+                continue
             }
+            try? FileManager.default.removeItem(at: folder)
         }
     }
 
@@ -203,15 +258,12 @@ public final class HistoryStore: @unchecked Sendable {
                 upsert(meta: meta, folder: folder)
             }
         }
-        // Prune orphaned rows — from the UNFILTERED table. records() hides
-        // silent/short-cancelled rows, and exactly those would otherwise linger
-        // forever as invisible ghosts after external folder cleanup.
-        let all = (try? queue.read { db in
-            try DictationRecord.fetchAll(db)
+        // Prune orphaned rows from the UNFILTERED table so silent/short-cancelled
+        // rows do not linger as invisible ghosts after external folder cleanup.
+        let all = (try? dbQueue.sync {
+            try fetchRecords(whereClause: nil, bindings: [], orderBy: "startedAt DESC", limit: nil)
         }) ?? []
-        let orphans = all.filter {
-            !FileManager.default.fileExists(atPath: $0.folder)
-        }
+        let orphans = all.filter { !FileManager.default.fileExists(atPath: $0.folder) }
         for orphan in orphans {
             delete(id: orphan.id, removeFolder: false)
         }
@@ -223,22 +275,10 @@ public final class HistoryStore: @unchecked Sendable {
     // MARK: - Reads
 
     public func records(matching query: String? = nil, limit: Int = 500) -> [DictationRecord] {
-        // History is a library of words + things needing attention — never an
-        // event log. Visible: anything with a transcript; retryable failures and
-        // offline-queued items; long cancelled recordings (recoverable). Silent
-        // rows and short cancels are discarded at the source and filtered here
-        // for legacy data. In-flight statuses (recording/recorded/transcribing)
-        // are NOT visible: the live session would surface in the attention shelf
-        // with Retry/Discard controls that double-upload or destroy it mid-flight
-        // (production pass 2); crash recovery reads them via interruptedRecords()
-        // and normalizes every one at launch.
-        let visible = """
-            (rawTranscript IS NOT NULL OR cleanedTranscript IS NOT NULL
-             OR status IN ('failed','queuedForRetry')
-             OR (status = 'cancelled' AND durationSeconds >= 10))
-            AND status != 'silent'
-            """
-        return (try? queue.read { db in
+        // History shows transcripts, retryable failures, offline-queued items,
+        // and recoverable long cancels (>= 10s); in-flight rows stay hidden so
+        // launch recovery normalizes them via interruptedRecords().
+        return (try? dbQueue.sync {
             if let query, !query.trimmingCharacters(in: .whitespaces).isEmpty {
                 // Escape LIKE wildcards so "100%" finds "100%" (audit L28).
                 let escaped = query
@@ -246,51 +286,58 @@ public final class HistoryStore: @unchecked Sendable {
                     .replacingOccurrences(of: "%", with: "\\%")
                     .replacingOccurrences(of: "_", with: "\\_")
                 let pattern = "%\(escaped)%"
-                return try DictationRecord
-                    .filter(sql: "(rawTranscript LIKE ? ESCAPE '\\' OR cleanedTranscript LIKE ? ESCAPE '\\' OR targetAppName LIKE ? ESCAPE '\\') AND \(visible)",
-                            arguments: [pattern, pattern, pattern])
-                    .order(sql: "startedAt DESC")
-                    .limit(limit)
-                    .fetchAll(db)
+                return try fetchRecords(
+                    whereClause: "(rawTranscript LIKE ? ESCAPE '\\' OR cleanedTranscript LIKE ? ESCAPE '\\' OR targetAppName LIKE ? ESCAPE '\\') AND \(Self.visibleFilter)",
+                    bindings: [.text(pattern), .text(pattern), .text(pattern)],
+                    orderBy: "startedAt DESC",
+                    limit: limit
+                )
             }
-            return try DictationRecord
-                .filter(sql: visible)
-                .order(sql: "startedAt DESC")
-                .limit(limit)
-                .fetchAll(db)
+            return try fetchRecords(
+                whereClause: Self.visibleFilter,
+                bindings: [],
+                orderBy: "startedAt DESC",
+                limit: limit
+            )
         }) ?? []
     }
 
     /// Every row id, visibility filter bypassed — test-only observability.
     func allIDsForTesting() -> [String] {
-        (try? queue.read { db in
-            try String.fetchAll(db, sql: "SELECT id FROM dictation ORDER BY startedAt")
+        (try? dbQueue.sync {
+            try connection.query("SELECT id FROM dictation ORDER BY startedAt") { $0.string(at: 0) }
         }) ?? []
     }
 
     /// Sessions the RetryQueue should drain: offline-queued plus transient failures.
     public func retryableRecords() -> [DictationRecord] {
-        (try? queue.read { db in
-            try DictationRecord
-                .filter(sql: "status = ? OR (status = ? AND errorCode IN (?, ?, ?))",
-                        arguments: [SessionMeta.Status.queuedForRetry.rawValue,
-                                    SessionMeta.Status.failed.rawValue,
-                                    "network", "timeout", "rate_limit"])
-                .order(sql: "startedAt ASC")
-                .fetchAll(db)
+        (try? dbQueue.sync {
+            try fetchRecords(
+                whereClause: "status = ? OR (status = ? AND errorCode IN (?, ?, ?))",
+                bindings: [
+                    .text(SessionMeta.Status.queuedForRetry.rawValue),
+                    .text(SessionMeta.Status.failed.rawValue),
+                    .text("network"), .text("timeout"), .text("rate_limit"),
+                ],
+                orderBy: "startedAt ASC",
+                limit: nil
+            )
         }) ?? []
     }
 
     /// Non-terminal sessions found at launch = the app died mid-flight.
     public func interruptedRecords() -> [DictationRecord] {
-        (try? queue.read { db in
-            try DictationRecord
-                .filter(sql: "status IN (?, ?, ?)",
-                        arguments: [SessionMeta.Status.recording.rawValue,
-                                    SessionMeta.Status.recorded.rawValue,
-                                    SessionMeta.Status.transcribing.rawValue])
-                .order(sql: "startedAt DESC")
-                .fetchAll(db)
+        (try? dbQueue.sync {
+            try fetchRecords(
+                whereClause: "status IN (?, ?, ?)",
+                bindings: [
+                    .text(SessionMeta.Status.recording.rawValue),
+                    .text(SessionMeta.Status.recorded.rawValue),
+                    .text(SessionMeta.Status.transcribing.rawValue),
+                ],
+                orderBy: "startedAt DESC",
+                limit: nil
+            )
         }) ?? []
     }
 
@@ -307,27 +354,72 @@ public final class HistoryStore: @unchecked Sendable {
     }
 
     public func stats() -> Stats {
-        (try? queue.read { db in
-            let rows = try Row.fetchAll(db, sql: """
+        (try? dbQueue.sync {
+            let rows = try connection.query("""
                 SELECT cleanedTranscript, durationSeconds FROM dictation
                 WHERE cleanedTranscript IS NOT NULL
-                """)
+                """) { ($0.string(at: 0), $0.optionalDouble(at: 1)) }
             var words = 0
             var timedWords = 0
             var speech = 0.0
-            for row in rows {
-                let text: String = row["cleanedTranscript"] ?? ""
-                // Whitespace-aware split (newlines count too — audit L29).
+            for (text, duration) in rows {
                 let count = text.split(whereSeparator: \.isWhitespace).count
                 words += count
-                if let duration: Double = row["durationSeconds"], duration > 0 {
+                if let duration, duration > 0 {
                     timedWords += count
                     speech += duration
                 }
             }
-            // WPM only over rows that actually have a duration.
             let wpm = speech > 10 ? Int(Double(timedWords) / (speech / 60)) : 0
             return Stats(totalWords: words, totalDictations: rows.count, averageWPM: wpm)
         }) ?? Stats(totalWords: 0, totalDictations: 0, averageWPM: 0)
+    }
+
+    // MARK: - Internal helpers (called on dbQueue)
+
+    private func fetchRecords(
+        whereClause: String?,
+        bindings: [SQLiteValue],
+        orderBy: String,
+        limit: Int?
+    ) throws -> [DictationRecord] {
+        var sql = "SELECT \(Self.selectColumns) FROM dictation"
+        if let whereClause { sql += " WHERE \(whereClause)" }
+        sql += " ORDER BY \(orderBy)"
+        var allBindings = bindings
+        if let limit {
+            sql += " LIMIT ?"
+            allBindings.append(.int(Int64(limit)))
+        }
+        return try connection.query(sql, bindings: allBindings) { row in
+            DictationRecord(row: row, parseDate: parseDate)
+        }
+    }
+
+    private func bindings(for record: DictationRecord) -> [SQLiteValue] {
+        [
+            .text(record.id),
+            .text(record.folder),
+            .text(dateFormatter.string(from: record.startedAt)),
+            .text(record.status),
+            .optionalText(record.targetAppName),
+            .optionalText(record.targetAppBundleID),
+            .optionalDouble(record.durationSeconds),
+            .optionalText(record.rawTranscript),
+            .optionalText(record.cleanedTranscript),
+            .optionalText(record.errorCode),
+            .optionalText(record.errorMessage),
+            .optionalDouble(record.pipelineSeconds),
+        ]
+    }
+
+    private func parseDate(_ raw: String) -> Date {
+        if let date = dateFormatter.date(from: raw) { return date }
+        if let date = fallbackDateFormatter.date(from: raw) { return date }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = iso.date(from: raw) { return date }
+        iso.formatOptions = [.withInternetDateTime]
+        return iso.date(from: raw) ?? Date(timeIntervalSince1970: 0)
     }
 }

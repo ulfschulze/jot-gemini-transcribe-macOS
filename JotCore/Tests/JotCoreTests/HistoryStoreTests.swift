@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import SQLite3
 import XCTest
 @testable import JotCore
 
@@ -34,9 +35,19 @@ final class HistoryStoreTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
-    private func makeSession(status: SessionMeta.Status, transcript: String?, onDisk: Bool) throws -> SessionMeta {
-        var meta = SessionMeta(id: UUID(), startedAt: Date(), status: status)
+    private func makeSession(
+        status: SessionMeta.Status,
+        transcript: String?,
+        onDisk: Bool,
+        startedAt: Date = Date(),
+        duration: Double? = nil,
+        errorCode: String? = nil
+    ) throws -> SessionMeta {
+        var meta = SessionMeta(id: UUID(), startedAt: startedAt, status: status)
         meta.rawTranscript = transcript
+        meta.cleanedTranscript = transcript
+        meta.audioDurationSeconds = duration
+        meta.errorCode = errorCode
         let folder = root
             .appendingPathComponent("recordings", isDirectory: true)
             .appendingPathComponent(meta.id.uuidString, isDirectory: true)
@@ -69,5 +80,131 @@ final class HistoryStoreTests: XCTestCase {
         let kept = try makeSession(status: .inserted, transcript: "still here", onDisk: true)
         store.reindex(recordingsRoot: recordings)
         XCTAssertEqual(store.allIDsForTesting(), [kept.id.uuidString])
+    }
+
+    func testUpsertRoundTripsAllFieldsAndUpdatesExistingRow() throws {
+        let startedAt = Date(timeIntervalSince1970: 1_765_450_629.336)
+        let id = UUID()
+        let folder = root.appendingPathComponent("recordings/\(id.uuidString)", isDirectory: true)
+
+        var meta = SessionMeta(id: id, startedAt: startedAt, status: .failed)
+        meta.targetAppName = "Ghostty"
+        meta.targetAppBundleID = "com.mitchellh.ghostty"
+        meta.audioDurationSeconds = 12.5
+        meta.rawTranscript = "raw words"
+        meta.cleanedTranscript = "Cleaned words."
+        meta.errorCode = "network"
+        meta.errorMessage = "offline"
+        meta.pipelineSeconds = 0.42
+        store.upsert(meta: meta, folder: folder)
+
+        let loaded = try XCTUnwrap(store.records().first)
+        XCTAssertEqual(loaded.id, id.uuidString)
+        XCTAssertEqual(loaded.folder, folder.path)
+        XCTAssertEqual(loaded.startedAt.timeIntervalSince1970, startedAt.timeIntervalSince1970, accuracy: 0.001)
+        XCTAssertEqual(loaded.status, "failed")
+        XCTAssertEqual(loaded.targetAppName, "Ghostty")
+        XCTAssertEqual(loaded.targetAppBundleID, "com.mitchellh.ghostty")
+        XCTAssertEqual(loaded.durationSeconds, 12.5)
+        XCTAssertEqual(loaded.rawTranscript, "raw words")
+        XCTAssertEqual(loaded.cleanedTranscript, "Cleaned words.")
+        XCTAssertEqual(loaded.errorCode, "network")
+        XCTAssertEqual(loaded.errorMessage, "offline")
+        XCTAssertEqual(loaded.pipelineSeconds, 0.42)
+
+        meta.status = .inserted
+        meta.errorCode = nil
+        meta.errorMessage = nil
+        store.upsert(meta: meta, folder: folder)
+
+        let updated = store.records()
+        XCTAssertEqual(updated.count, 1)
+        XCTAssertEqual(updated[0].status, "inserted")
+        XCTAssertNil(updated[0].errorCode)
+        XCTAssertNil(updated[0].errorMessage)
+    }
+
+    func testVisibilityFilterAndEscapedSearch() throws {
+        let base = Date(timeIntervalSince1970: 1_765_450_000)
+        _ = try makeSession(status: .silent, transcript: nil, onDisk: false, startedAt: base)
+        _ = try makeSession(status: .cancelled, transcript: nil, onDisk: false, startedAt: base.addingTimeInterval(1), duration: 4)
+        _ = try makeSession(status: .recording, transcript: nil, onDisk: false, startedAt: base.addingTimeInterval(2))
+        let longCancel = try makeSession(status: .cancelled, transcript: nil, onDisk: false, startedAt: base.addingTimeInterval(3), duration: 12)
+        let pct = try makeSession(status: .inserted, transcript: "Save 100% now", onDisk: false, startedAt: base.addingTimeInterval(4))
+        let plain = try makeSession(status: .inserted, transcript: "Save 1000 now", onDisk: false, startedAt: base.addingTimeInterval(5))
+
+        let visibleIDs = store.records().map(\.id)
+        XCTAssertEqual(visibleIDs, [plain.id.uuidString, pct.id.uuidString, longCancel.id.uuidString])
+
+        let matches = store.records(matching: "100%")
+        XCTAssertEqual(matches.map(\.id), [pct.id.uuidString])
+    }
+
+    func testRetryableInterruptedDeleteAndStats() throws {
+        let base = Date(timeIntervalSince1970: 1_765_450_000)
+        let queued = try makeSession(status: .queuedForRetry, transcript: nil, onDisk: false, startedAt: base)
+        let netFail = try makeSession(status: .failed, transcript: nil, onDisk: false, startedAt: base.addingTimeInterval(1), errorCode: "network")
+        _ = try makeSession(status: .failed, transcript: nil, onDisk: false, startedAt: base.addingTimeInterval(2), errorCode: "auth")
+        let inFlight = try makeSession(status: .transcribing, transcript: nil, onDisk: false, startedAt: base.addingTimeInterval(3))
+        let spoken = try makeSession(status: .inserted, transcript: "one two\nthree four five six", onDisk: true, startedAt: base.addingTimeInterval(4), duration: 12)
+
+        XCTAssertEqual(store.retryableRecords().map(\.id), [queued.id.uuidString, netFail.id.uuidString])
+        XCTAssertEqual(store.interruptedRecords().map(\.id), [inFlight.id.uuidString])
+
+        let stats = store.stats()
+        XCTAssertEqual(stats.totalDictations, 1)
+        XCTAssertEqual(stats.totalWords, 6)
+        XCTAssertEqual(stats.averageWPM, 30)
+
+        let spokenFolder = root.appendingPathComponent("recordings/\(spoken.id.uuidString)", isDirectory: true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: spokenFolder.path))
+        store.delete(id: spoken.id.uuidString, removeFolder: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: spokenFolder.path))
+        XCTAssertEqual(store.stats().totalDictations, 0)
+    }
+
+    func testOpensLegacyV1DatabaseAndMigratesErrorMessage() throws {
+        let legacyURL = root.appendingPathComponent("legacy-v1.sqlite")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(legacyURL.path, &db), SQLITE_OK)
+        let setupSQL = """
+            CREATE TABLE grdb_migrations (identifier TEXT NOT NULL PRIMARY KEY);
+            CREATE TABLE dictation (
+                id TEXT PRIMARY KEY NOT NULL,
+                folder TEXT NOT NULL,
+                startedAt DATETIME NOT NULL,
+                status TEXT NOT NULL,
+                targetAppName TEXT,
+                targetAppBundleID TEXT,
+                durationSeconds DOUBLE,
+                rawTranscript TEXT,
+                cleanedTranscript TEXT,
+                errorCode TEXT,
+                pipelineSeconds DOUBLE
+            );
+            INSERT INTO dictation (id, folder, startedAt, status, cleanedTranscript, pipelineSeconds)
+            VALUES ('legacy-1', '/tmp/legacy-1', '2026-12-11 11:38:17.752', 'inserted', 'hello legacy', 0.35);
+            """
+        XCTAssertEqual(sqlite3_exec(db, setupSQL, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+
+        let migrated = try HistoryStore(databaseURL: legacyURL)
+        let rows = migrated.records()
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows[0].id, "legacy-1")
+        XCTAssertEqual(rows[0].cleanedTranscript, "hello legacy")
+        XCTAssertEqual(rows[0].pipelineSeconds, 0.35)
+        XCTAssertNil(rows[0].errorMessage)
+    }
+
+    func testQuarantinesCorruptDatabaseAndRecreates() throws {
+        let corruptURL = root.appendingPathComponent("corrupt.sqlite")
+        try Data("not a valid sqlite file".utf8).write(to: corruptURL)
+
+        let recovered = try HistoryStore(databaseURL: corruptURL)
+        XCTAssertTrue(recovered.records().isEmpty)
+
+        let files = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        XCTAssertTrue(files.contains { $0.contains("corrupt-") && $0.hasSuffix(".sqlite") })
     }
 }

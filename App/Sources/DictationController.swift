@@ -247,7 +247,7 @@ final class DictationController {
             // until permissions are granted — and the migrating cohort is exactly
             // the cohort that gets re-prompted.
             announceSmartRestoredIfNeeded()
-            // Idle time, not insert time: Sauce's one-time keyboard-layout
+            // Idle time, not insert time: the one-time keyboard-layout
             // lookup otherwise lands between transcript-ready and ⌘V.
             Task { @MainActor in PasteInserter.warmKeyboardLayout() }
         } else {

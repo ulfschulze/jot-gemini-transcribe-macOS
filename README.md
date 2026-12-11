@@ -148,7 +148,7 @@ JotCore/        all engine logic, headless and testable
   TranscriptionClient/  Gemini calls, timeouts, retries, FLAC
   FormattingPipeline/   cleanup prompt, validation gate, dictionary rules
   InsertionEngine/      the AX → paste → clipboard ladder
-  HistoryStore/         GRDB index, recovery, retry queue, retention
+  HistoryStore/         SQLite index, recovery, retry queue, retention
 scripts/        build, test, icon, DMG, release
 docs/           privacy, releasing, design specs, research
 ```

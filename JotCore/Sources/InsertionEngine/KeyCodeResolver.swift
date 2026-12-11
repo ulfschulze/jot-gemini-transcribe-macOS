@@ -15,56 +15,26 @@
 import Carbon.HIToolbox
 import Foundation
 
-/// Resolves the layout-aware virtual keycode for `'v'` (9 on QWERTY/QWERTZ,
-/// 47 on Dvorak) using macOS Carbon Text Input Sources, cached until the user
-/// switches keyboard input sources.
+/// Resolves the layout-aware virtual keycode for `⌘V` (9 on QWERTY/QWERTZ,
+/// Dvorak – QWERTY ⌘, and non-Latin layouts; 47 on ordinary Dvorak) using
+/// macOS Carbon Text Input Sources.
 @MainActor
 enum KeyCodeResolver {
-    private static var cachedVKeyCode: CGKeyCode?
-    private static var observingChanges = false
+    private static let commandModifierState = UInt32((cmdKey >> 8) & 0xFF)
 
     static func warmUp() {
         _ = keyCodeForV()
     }
 
     static func keyCodeForV() -> CGKeyCode {
-        registerChangeObserverIfNeeded()
-        if let cachedVKeyCode {
-            return cachedVKeyCode
+        guard let current = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let code = findVKeyCode(in: current) else {
+            return CGKeyCode(kVK_ANSI_V)
         }
-        let resolved = lookupVKeyCode()
-        cachedVKeyCode = resolved
-        return resolved
+        return code
     }
 
-    private static func registerChangeObserverIfNeeded() {
-        guard !observingChanges else { return }
-        observingChanges = true
-        let name = Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String)
-        DistributedNotificationCenter.default().addObserver(
-            forName: name,
-            object: nil,
-            queue: .main
-        ) { _ in
-            Task { @MainActor in
-                cachedVKeyCode = nil
-            }
-        }
-    }
-
-    private static func lookupVKeyCode() -> CGKeyCode {
-        if let current = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
-           let code = findVKeyCode(in: current) {
-            return code
-        }
-        if let ascii = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
-           let code = findVKeyCode(in: ascii) {
-            return code
-        }
-        return CGKeyCode(kVK_ANSI_V)
-    }
-
-    private static func findVKeyCode(in source: TISInputSource) -> CGKeyCode? {
+    static func findVKeyCode(in source: TISInputSource) -> CGKeyCode? {
         guard let rawProperty = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
             return nil
         }
@@ -73,18 +43,18 @@ enum KeyCodeResolver {
         let layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
         let keyboardType = UInt32(LMGetKbdType())
 
-        if producesV(keyCode: UInt16(kVK_ANSI_V), layout: layout, keyboardType: keyboardType) {
+        if producesCommandV(keyCode: UInt16(kVK_ANSI_V), layout: layout, keyboardType: keyboardType) {
             return CGKeyCode(kVK_ANSI_V)
         }
         for keyCode in UInt16(0)..<128 where keyCode != UInt16(kVK_ANSI_V) {
-            if producesV(keyCode: keyCode, layout: layout, keyboardType: keyboardType) {
+            if producesCommandV(keyCode: keyCode, layout: layout, keyboardType: keyboardType) {
                 return CGKeyCode(keyCode)
             }
         }
         return nil
     }
 
-    private static func producesV(
+    private static func producesCommandV(
         keyCode: UInt16,
         layout: UnsafePointer<UCKeyboardLayout>,
         keyboardType: UInt32
@@ -96,7 +66,7 @@ enum KeyCodeResolver {
             layout,
             keyCode,
             UInt16(kUCKeyActionDisplay),
-            0,
+            commandModifierState,
             keyboardType,
             OptionBits(kUCKeyTranslateNoDeadKeysMask),
             &deadKeyState,

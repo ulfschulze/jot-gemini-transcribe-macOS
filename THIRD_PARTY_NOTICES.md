@@ -25,7 +25,7 @@ repository's Apache 2.0 license. See `App/Resources/Sounds/ATTRIBUTION.md`.
 
 ## Swift packages
 
-None — `JotCore` and `Jot` use only Apple system frameworks (SQLite3, Carbon/HIToolbox, AVFoundation, AppKit, SwiftUI, Security, Network).
+None — `JotCore` and `Jot` use only Apple system frameworks (e.g., SQLite3, Carbon/HIToolbox, AVFoundation, AppKit, SwiftUI, Security, Network).
 
 ## Trademarks
 

@@ -53,7 +53,7 @@ public struct DictationRecord: Codable, Equatable, Identifiable, Sendable {
         self.pipelineSeconds = meta.pipelineSeconds
     }
 
-    fileprivate init(row: SQLiteRow, parseDate: (String) -> Date) {
+    fileprivate init(row: borrowing SQLiteRow, parseDate: (String) -> Date) {
         self.id = row.string(at: 0)
         self.folder = row.string(at: 1)
         self.startedAt = parseDate(row.string(at: 2))
@@ -122,7 +122,7 @@ public final class HistoryStore: @unchecked Sendable {
     private static func configure(_ db: SQLiteConnection) throws {
         // WAL + NORMAL: folders are the source of truth and reindex() rebuilds
         // the index from them, avoiding rollback-journal fsync stalls on launch.
-        try db.execute("PRAGMA busy_timeout = 5000")
+        try db.execute("PRAGMA busy_timeout = 500")
         try db.execute("PRAGMA journal_mode = WAL")
         try db.execute("PRAGMA synchronous = NORMAL")
         _ = try db.query("PRAGMA schema_version") { $0.string(at: 0) }
@@ -133,8 +133,8 @@ public final class HistoryStore: @unchecked Sendable {
             let db = try SQLiteConnection(path: databaseURL.path)
             try configure(db)
             return db
-        } catch {
-            Log.history.error("HistoryStore: open failed (\(error)) — quarantining and recreating index")
+        } catch let error as SQLiteError where error.isCorruption {
+            Log.history.error("HistoryStore: corrupt index (\(error)) — quarantining and recreating")
             quarantineCorruptFiles(at: databaseURL)
             let db = try SQLiteConnection(path: databaseURL.path)
             try configure(db)
@@ -147,8 +147,14 @@ public final class HistoryStore: @unchecked Sendable {
         let quarantine = databaseURL.deletingPathExtension()
             .appendingPathExtension("corrupt-\(Int(Date().timeIntervalSince1970)).sqlite")
         try? fm.moveItem(at: databaseURL, to: quarantine)
+        // Move WAL/SHM alongside the main file so forensics survive and no stale
+        // WAL replays onto the freshly created index.
         for suffix in ["-wal", "-shm"] {
-            try? fm.removeItem(atPath: databaseURL.path + suffix)
+            let source = URL(fileURLWithPath: databaseURL.path + suffix)
+            let destination = URL(fileURLWithPath: quarantine.path + suffix)
+            if fm.fileExists(atPath: source.path) {
+                try? fm.moveItem(at: source, to: destination)
+            }
         }
     }
 
@@ -158,28 +164,37 @@ public final class HistoryStore: @unchecked Sendable {
 
     private func migrate() throws {
         try dbQueue.sync {
-            try connection.execute("""
-                CREATE TABLE IF NOT EXISTS dictation (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    folder TEXT NOT NULL,
-                    startedAt DATETIME NOT NULL,
-                    status TEXT NOT NULL,
-                    targetAppName TEXT,
-                    targetAppBundleID TEXT,
-                    durationSeconds DOUBLE,
-                    rawTranscript TEXT,
-                    cleanedTranscript TEXT,
-                    errorCode TEXT,
-                    pipelineSeconds DOUBLE,
-                    errorMessage TEXT
-                )
-                """)
-            let columns = try connection.query("PRAGMA table_info(dictation)") { $0.string(at: 1) }
-            if !columns.contains("errorMessage") {
-                try connection.execute("ALTER TABLE dictation ADD COLUMN errorMessage TEXT")
+            try connection.inTransaction {
+                try connection.execute("""
+                    CREATE TABLE IF NOT EXISTS dictation (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        folder TEXT NOT NULL,
+                        startedAt DATETIME NOT NULL,
+                        status TEXT NOT NULL,
+                        targetAppName TEXT,
+                        targetAppBundleID TEXT,
+                        durationSeconds DOUBLE,
+                        rawTranscript TEXT,
+                        cleanedTranscript TEXT,
+                        errorCode TEXT,
+                        pipelineSeconds DOUBLE,
+                        errorMessage TEXT
+                    )
+                    """)
+                let columns = try connection.query("PRAGMA table_info(dictation)") { $0.string(at: 1) }
+                if !columns.contains("errorMessage") {
+                    try connection.execute("ALTER TABLE dictation ADD COLUMN errorMessage TEXT")
+                }
+                try connection.execute("CREATE INDEX IF NOT EXISTS dictation_on_startedAt ON dictation(startedAt)")
+                try connection.execute("CREATE INDEX IF NOT EXISTS dictation_on_status ON dictation(status)")
+                // Preserve GRDB migration markers so rolling back to an older build
+                // does not fail trying to re-create existing tables or columns.
+                try connection.execute("CREATE TABLE IF NOT EXISTS grdb_migrations (identifier TEXT NOT NULL PRIMARY KEY)")
+                try connection.execute("""
+                    INSERT OR IGNORE INTO grdb_migrations (identifier)
+                    VALUES ('v1'), ('v2-errorMessage')
+                    """)
             }
-            try connection.execute("CREATE INDEX IF NOT EXISTS dictation_on_startedAt ON dictation(startedAt)")
-            try connection.execute("CREATE INDEX IF NOT EXISTS dictation_on_status ON dictation(status)")
         }
     }
 
@@ -189,11 +204,7 @@ public final class HistoryStore: @unchecked Sendable {
         let record = DictationRecord(meta: meta, folder: folder)
         do {
             try dbQueue.sync {
-                try connection.run("""
-                    INSERT OR REPLACE INTO dictation (
-                        \(Self.selectColumns)
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, bindings: bindings(for: record))
+                try writeRecord(record)
             }
             Self.notifyChanged()
         } catch {
@@ -253,22 +264,41 @@ public final class HistoryStore: @unchecked Sendable {
         let folders = (try? FileManager.default.contentsOfDirectory(
             at: recordingsRoot, includingPropertiesForKeys: nil
         )) ?? []
-        for folder in folders where folder.hasDirectoryPath {
-            if let meta = SessionMeta.read(from: folder) {
-                upsert(meta: meta, folder: folder)
+        let diskRecords: [DictationRecord] = folders
+            .filter(\.hasDirectoryPath)
+            .compactMap { folder in
+                SessionMeta.read(from: folder).map { DictationRecord(meta: $0, folder: folder) }
             }
-        }
-        // Prune orphaned rows from the UNFILTERED table so silent/short-cancelled
-        // rows do not linger as invisible ghosts after external folder cleanup.
-        let all = (try? dbQueue.sync {
-            try fetchRecords(whereClause: nil, bindings: [], orderBy: "startedAt DESC", limit: nil)
-        }) ?? []
-        let orphans = all.filter { !FileManager.default.fileExists(atPath: $0.folder) }
-        for orphan in orphans {
-            delete(id: orphan.id, removeFolder: false)
-        }
-        if !orphans.isEmpty {
-            Log.history.info("reindex pruned \(orphans.count) orphaned row(s)")
+
+        do {
+            let changed = try dbQueue.sync { () throws -> Bool in
+                let existing = try fetchRecords(whereClause: nil, bindings: [], orderBy: "startedAt DESC", limit: nil)
+                let existingByID = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
+                let toWrite = diskRecords.filter { record in
+                    guard let current = existingByID[record.id] else { return true }
+                    return !recordsMatch(current, record)
+                }
+                let orphans = existing.filter { !FileManager.default.fileExists(atPath: $0.folder) }
+                guard !toWrite.isEmpty || !orphans.isEmpty else { return false }
+
+                try connection.inTransaction {
+                    for record in toWrite {
+                        try writeRecord(record)
+                    }
+                    for orphan in orphans {
+                        try connection.run("DELETE FROM dictation WHERE id = ?", bindings: [.text(orphan.id)])
+                    }
+                }
+                if !orphans.isEmpty {
+                    Log.history.info("reindex pruned \(orphans.count) orphaned row(s)")
+                }
+                return true
+            }
+            if changed {
+                Self.notifyChanged()
+            }
+        } catch {
+            Log.history.error("HistoryStore: reindex failed: \(error)")
         }
     }
 
@@ -377,6 +407,31 @@ public final class HistoryStore: @unchecked Sendable {
 
     // MARK: - Internal helpers (called on dbQueue)
 
+    private func writeRecord(_ record: DictationRecord) throws {
+        try connection.run("""
+            INSERT OR REPLACE INTO dictation (
+                \(Self.selectColumns)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, bindings: bindings(for: record))
+    }
+
+    private func recordsMatch(_ lhs: DictationRecord, _ rhs: DictationRecord) -> Bool {
+        // SessionMeta.write encodes startedAt with ISO-8601 whole-second precision,
+        // so tolerate sub-second timestamp differences (and symlinked folder paths
+        // such as /var vs /private/var) to avoid rewriting unchanged rows on reindex.
+        guard abs(lhs.startedAt.timeIntervalSince(rhs.startedAt)) < 1.0,
+              lhs.folderURL.resolvingSymlinksInPath().path == rhs.folderURL.resolvingSymlinksInPath().path else {
+            return false
+        }
+        var normalizedLHS = lhs
+        var normalizedRHS = rhs
+        normalizedLHS.startedAt = Date(timeIntervalSince1970: 0)
+        normalizedRHS.startedAt = Date(timeIntervalSince1970: 0)
+        normalizedLHS.folder = ""
+        normalizedRHS.folder = ""
+        return normalizedLHS == normalizedRHS
+    }
+
     private func fetchRecords(
         whereClause: String?,
         bindings: [SQLiteValue],
@@ -416,10 +471,6 @@ public final class HistoryStore: @unchecked Sendable {
     private func parseDate(_ raw: String) -> Date {
         if let date = dateFormatter.date(from: raw) { return date }
         if let date = fallbackDateFormatter.date(from: raw) { return date }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = iso.date(from: raw) { return date }
-        iso.formatOptions = [.withInternetDateTime]
-        return iso.date(from: raw) ?? Date(timeIntervalSince1970: 0)
+        return Date(timeIntervalSince1970: 0)
     }
 }

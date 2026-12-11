@@ -34,12 +34,16 @@ struct SQLiteError: Error, CustomStringConvertible {
     let code: Int32
     let message: String
     var description: String { "SQLite error \(code): \(message)" }
+
+    var isCorruption: Bool {
+        code == SQLITE_CORRUPT || code == SQLITE_NOTADB
+    }
 }
 
-struct SQLiteRow {
+struct SQLiteRow: ~Copyable {
     private let statement: OpaquePointer
 
-    init(_ statement: OpaquePointer) {
+    fileprivate init(_ statement: OpaquePointer) {
         self.statement = statement
     }
 
@@ -48,11 +52,17 @@ struct SQLiteRow {
     }
 
     func optionalString(at column: Int32) -> String? {
-        guard sqlite3_column_type(statement, column) != SQLITE_NULL,
-              let pointer = sqlite3_column_text(statement, column) else {
+        guard sqlite3_column_type(statement, column) != SQLITE_NULL else {
             return nil
         }
-        return String(cString: pointer)
+        // Per SQLite docs, call sqlite3_column_text before sqlite3_column_bytes
+        // so embedded NUL bytes survive UTF-8 decoding intact.
+        guard let pointer = sqlite3_column_text(statement, column) else {
+            return ""
+        }
+        let byteCount = Int(sqlite3_column_bytes(statement, column))
+        guard byteCount > 0 else { return "" }
+        return String(decoding: UnsafeBufferPointer(start: pointer, count: byteCount), as: UTF8.self)
     }
 
     func optionalDouble(at column: Int32) -> Double? {
@@ -94,6 +104,18 @@ final class SQLiteConnection {
         }
     }
 
+    func inTransaction<T>(_ body: () throws -> T) throws -> T {
+        try execute("BEGIN IMMEDIATE")
+        do {
+            let value = try body()
+            try execute("COMMIT")
+            return value
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+
     func run(_ sql: String, bindings: [SQLiteValue] = []) throws {
         let statement = try prepare(sql, bindings: bindings)
         defer { sqlite3_finalize(statement) }
@@ -106,7 +128,7 @@ final class SQLiteConnection {
     func query<T>(
         _ sql: String,
         bindings: [SQLiteValue] = [],
-        map: (SQLiteRow) -> T
+        map: (borrowing SQLiteRow) -> T
     ) throws -> [T] {
         let statement = try prepare(sql, bindings: bindings)
         defer { sqlite3_finalize(statement) }
@@ -114,7 +136,8 @@ final class SQLiteConnection {
         while true {
             let result = sqlite3_step(statement)
             if result == SQLITE_ROW {
-                rows.append(map(SQLiteRow(statement)))
+                let row = SQLiteRow(statement)
+                rows.append(map(row))
             } else if result == SQLITE_DONE {
                 return rows
             } else {
@@ -141,20 +164,30 @@ final class SQLiteConnection {
     private func bind(_ values: [SQLiteValue], to statement: OpaquePointer) throws {
         for (offset, value) in values.enumerated() {
             let index = Int32(offset + 1)
-            let result: Int32
-            switch value {
-            case .text(let string):
-                result = sqlite3_bind_text(statement, index, string, -1, Self.transient)
-            case .double(let number):
-                result = sqlite3_bind_double(statement, index, number)
-            case .int(let number):
-                result = sqlite3_bind_int64(statement, index, number)
-            case .null:
-                result = sqlite3_bind_null(statement, index)
-            }
+            let result = bindValue(value, at: index, in: statement)
             guard result == SQLITE_OK else {
                 throw SQLiteError(code: result, message: lastErrorMessage())
             }
+        }
+    }
+
+    private func bindValue(_ value: SQLiteValue, at index: Int32, in statement: OpaquePointer) -> Int32 {
+        switch value {
+        case .text(let string):
+            let utf8 = Array(string.utf8)
+            guard !utf8.isEmpty else {
+                return sqlite3_bind_text(statement, index, "", 0, Self.transient)
+            }
+            return utf8.withUnsafeBytes { buffer in
+                let base = buffer.bindMemory(to: CChar.self).baseAddress
+                return sqlite3_bind_text(statement, index, base, Int32(utf8.count), Self.transient)
+            }
+        case .double(let number):
+            return sqlite3_bind_double(statement, index, number)
+        case .int(let number):
+            return sqlite3_bind_int64(statement, index, number)
+        case .null:
+            return sqlite3_bind_null(statement, index)
         }
     }
 

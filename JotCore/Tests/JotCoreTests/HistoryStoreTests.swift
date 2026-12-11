@@ -75,14 +75,22 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(remaining, [keptVisible.id.uuidString, keptInvisible.id.uuidString])
     }
 
-    func testReindexKeepsRowsWithFolders() throws {
+    func testReindexKeepsRowsWithFoldersAndSkipsUnchangedNotification() throws {
         let recordings = root.appendingPathComponent("recordings", isDirectory: true)
         let kept = try makeSession(status: .inserted, transcript: "still here", onDisk: true)
+
+        var notifications = 0
+        let token = NotificationCenter.default.addObserver(
+            forName: .gtHistoryDidChange, object: nil, queue: nil
+        ) { _ in notifications += 1 }
+        defer { NotificationCenter.default.removeObserver(token) }
+
         store.reindex(recordingsRoot: recordings)
         XCTAssertEqual(store.allIDsForTesting(), [kept.id.uuidString])
+        XCTAssertEqual(notifications, 0, "unchanged reindex must not rewrite or notify")
     }
 
-    func testUpsertRoundTripsAllFieldsAndUpdatesExistingRow() throws {
+    func testUpsertRoundTripsAllFieldsIncludingEmbeddedNUL() throws {
         let startedAt = Date(timeIntervalSince1970: 1_765_450_629.336)
         let id = UUID()
         let folder = root.appendingPathComponent("recordings/\(id.uuidString)", isDirectory: true)
@@ -91,8 +99,8 @@ final class HistoryStoreTests: XCTestCase {
         meta.targetAppName = "Ghostty"
         meta.targetAppBundleID = "com.mitchellh.ghostty"
         meta.audioDurationSeconds = 12.5
-        meta.rawTranscript = "raw words"
-        meta.cleanedTranscript = "Cleaned words."
+        meta.rawTranscript = "left\0right tail"
+        meta.cleanedTranscript = "left\0right tail"
         meta.errorCode = "network"
         meta.errorMessage = "offline"
         meta.pipelineSeconds = 0.42
@@ -106,11 +114,12 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(loaded.targetAppName, "Ghostty")
         XCTAssertEqual(loaded.targetAppBundleID, "com.mitchellh.ghostty")
         XCTAssertEqual(loaded.durationSeconds, 12.5)
-        XCTAssertEqual(loaded.rawTranscript, "raw words")
-        XCTAssertEqual(loaded.cleanedTranscript, "Cleaned words.")
+        XCTAssertEqual(loaded.rawTranscript, "left\0right tail")
+        XCTAssertEqual(loaded.cleanedTranscript, "left\0right tail")
         XCTAssertEqual(loaded.errorCode, "network")
         XCTAssertEqual(loaded.errorMessage, "offline")
         XCTAssertEqual(loaded.pipelineSeconds, 0.42)
+        XCTAssertEqual(store.stats().totalWords, 2)
 
         meta.status = .inserted
         meta.errorCode = nil
@@ -163,12 +172,17 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(store.stats().totalDictations, 0)
     }
 
-    func testOpensLegacyV1DatabaseAndMigratesErrorMessage() throws {
+    func testFreshAndMigratedDatabasesRecordGRDBMigrationMarkers() throws {
+        let freshURL = root.appendingPathComponent("fresh.sqlite")
+        _ = try HistoryStore(databaseURL: freshURL)
+        XCTAssertEqual(try migrationMarkers(at: freshURL), ["v1", "v2-errorMessage"])
+
         let legacyURL = root.appendingPathComponent("legacy-v1.sqlite")
         var db: OpaquePointer?
         XCTAssertEqual(sqlite3_open(legacyURL.path, &db), SQLITE_OK)
         let setupSQL = """
             CREATE TABLE grdb_migrations (identifier TEXT NOT NULL PRIMARY KEY);
+            INSERT INTO grdb_migrations (identifier) VALUES ('v1');
             CREATE TABLE dictation (
                 id TEXT PRIMARY KEY NOT NULL,
                 folder TEXT NOT NULL,
@@ -195,16 +209,40 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(rows[0].cleanedTranscript, "hello legacy")
         XCTAssertEqual(rows[0].pipelineSeconds, 0.35)
         XCTAssertNil(rows[0].errorMessage)
+        XCTAssertEqual(try migrationMarkers(at: legacyURL), ["v1", "v2-errorMessage"])
     }
 
-    func testQuarantinesCorruptDatabaseAndRecreates() throws {
+    func testQuarantinesCorruptDatabaseAndMovesWALSidecar() throws {
         let corruptURL = root.appendingPathComponent("corrupt.sqlite")
         try Data("not a valid sqlite file".utf8).write(to: corruptURL)
+        try Data("wal bytes".utf8).write(to: URL(fileURLWithPath: corruptURL.path + "-wal"))
 
         let recovered = try HistoryStore(databaseURL: corruptURL)
         XCTAssertTrue(recovered.records().isEmpty)
 
         let files = try FileManager.default.contentsOfDirectory(atPath: root.path)
         XCTAssertTrue(files.contains { $0.contains("corrupt-") && $0.hasSuffix(".sqlite") })
+        XCTAssertTrue(files.contains { $0.contains("corrupt-") && $0.hasSuffix(".sqlite-wal") })
+    }
+
+    func testLockedDatabaseThrowsInsteadOfQuarantining() throws {
+        let lockedURL = root.appendingPathComponent("locked.sqlite")
+        let initial = try HistoryStore(databaseURL: lockedURL)
+        let meta = SessionMeta(id: UUID(), startedAt: Date(), status: .inserted)
+        initial.upsert(meta: meta, folder: root.appendingPathComponent("recordings/\(meta.id.uuidString)"))
+
+        // Hold an exclusive lock on a second connection so PRAGMA journal_mode = WAL gets SQLITE_BUSY.
+        let holder = try SQLiteConnection(path: lockedURL.path)
+        try holder.execute("BEGIN EXCLUSIVE")
+        defer { try? holder.execute("ROLLBACK") }
+
+        XCTAssertThrowsError(try HistoryStore(databaseURL: lockedURL))
+        let files = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        XCTAssertFalse(files.contains { $0.contains("corrupt-") }, "a locked DB must never be quarantined")
+    }
+
+    private func migrationMarkers(at url: URL) throws -> [String] {
+        let conn = try SQLiteConnection(path: url.path)
+        return try conn.query("SELECT identifier FROM grdb_migrations ORDER BY identifier") { $0.string(at: 0) }
     }
 }

@@ -22,10 +22,9 @@ final class SettingsLiveUpdateTests: XCTestCase {
     private let settings = SettingsStore()
 
     override func tearDown() {
-        for key in ["showIdleIndicator", "soundsEnabled", "doubleTapLock", "gateTrips",
-                    "experimentalNoiseHandling", "smartTranscription", "smartCleanupPass",
-                    "legacyTranscribeEndpoint", "transcribeModelOverride", "liveModelOverride",
-                    "cleanupModelOverride"] {
+        for key in ["showIdleIndicator", "soundsEnabled", "doubleTapLock",
+                    "experimentalNoiseHandling", "smartTranscription",
+                    "transcribeModelOverride", "liveModelOverride"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
         LiveStats().reset()
@@ -49,8 +48,6 @@ final class SettingsLiveUpdateTests: XCTestCase {
         expectChange(forKey: "showIdleIndicator") { settings.setShowIdleIndicator(false) }
         expectChange(forKey: "soundsEnabled") { settings.setSoundsEnabled(false) }
         expectChange(forKey: "smartTranscription") { settings.setSmartTranscription(false) }
-        expectChange(forKey: "smartCleanupPass") { settings.setSmartCleanupPass(false) }
-        expectChange(forKey: "legacyTranscribeEndpoint") { settings.setLegacyTranscribeEndpoint(true) }
         expectChange(forKey: "doubleTapLock") { settings.setDoubleTapLock(true) }
         expectChange(forKey: "hotkeyKey") { settings.setHotkeyKey(.fn) }
         expectChange(forKey: "audioRetentionDays") { settings.setAudioRetentionDays(7) }
@@ -62,15 +59,12 @@ final class SettingsLiveUpdateTests: XCTestCase {
         let defaults = settings.geminiConfig
         XCTAssertEqual(defaults.transcribeModel, "gemini-transcribe-1")
         XCTAssertEqual(defaults.liveModel, "gemini-transcribe-live-1")
-        XCTAssertEqual(defaults.cleanupModel, "gemini-3.5-flash-lite")
 
         settings.setTranscribeModelOverride("  custom-batch  ")
         settings.setLiveModelOverride("  custom-live  ")
-        settings.setCleanupModelOverride("  custom-cleanup  ")
         let overridden = settings.geminiConfig
         XCTAssertEqual(overridden.transcribeModel, "custom-batch")
         XCTAssertEqual(overridden.liveModel, "custom-live")
-        XCTAssertEqual(overridden.cleanupModel, "custom-cleanup")
 
         settings.setLiveModelOverride("   ")
         XCTAssertEqual(settings.geminiConfig.liveModel, "gemini-transcribe-live-1")
@@ -104,20 +98,6 @@ final class SettingsLiveUpdateTests: XCTestCase {
         settings.setLiveModelOverride("custom-live-2")
         XCTAssertFalse(stats.shouldStopTrying)
     }
-
-    func testManualReEnableClearsGateTrips() {
-        // Three trips inside the window = degraded.
-        _ = settings.recordGateTrip()
-        _ = settings.recordGateTrip()
-        XCTAssertEqual(settings.recordGateTrip(), 3)
-        // The user deliberately re-enables the tone pass: the slate must be clean,
-        // or a single further trip instantly re-degrades and their choice loses.
-        // (This clear moved from setSmartFormatting when auto-degrade re-pointed
-        // at the opt-in pass — if it had not moved, this test would still pass on
-        // the old key while the real behaviour silently regressed.)
-        settings.setSmartCleanupPass(true)
-        XCTAssertEqual(settings.recordGateTrip(), 1)
-    }
 }
 
 final class DictionaryImportTests: XCTestCase {
@@ -147,19 +127,6 @@ final class DictionaryImportTests: XCTestCase {
         let count = store.importCSV("gemini,\nGemini,\nVeo,\nveo,")
         XCTAssertEqual(count, 1)
         XCTAssertEqual(store.entries().map(\.term), ["Gemini", "Veo"])
-    }
-
-    func testSpellingsPrioritizeStarred() {
-        for i in 0..<12 {
-            _ = store.add(term: "term\(i)", misspelling: "wrong\(i)")
-        }
-        // Star the OLDEST entry — insertion order would leave it last.
-        let oldest = store.entries().first!
-        store.toggleStar(id: oldest.id)
-        let spellings = store.spellings()
-        XCTAssertEqual(spellings.count, 10)
-        XCTAssertEqual(spellings.first?.right, oldest.term,
-                       "starred entries must lead the prompt's spelling hints")
     }
 
     func testCSVExportImportRoundTripsStarsAndAcceptsLegacyColumns() {

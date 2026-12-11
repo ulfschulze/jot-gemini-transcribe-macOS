@@ -20,20 +20,16 @@ public struct GeminiConfig: Sendable, Equatable {
     public var endpoint: URL
     public var transcribeModel: String
     public var liveModel: String
-    public var cleanupModel: String
 
     public init(
         endpoint: URL = URL(string: "https://generativelanguage.googleapis.com")!,
         transcribeModel: String = "gemini-transcribe-1",
-        liveModel: String = "gemini-transcribe-live-1",
-        cleanupModel: String = "gemini-3.5-flash-lite"
+        liveModel: String = "gemini-transcribe-live-1"
     ) {
         self.endpoint = endpoint
         self.transcribeModel = transcribeModel
         self.liveModel = liveModel
-        self.cleanupModel = cleanupModel
     }
-
 }
 
 public extension GeminiClient {
@@ -51,9 +47,7 @@ public extension GeminiClient {
     }
 }
 
-/// Low-level Gemini API client. Uses non-streaming `generateContent`: the probe
-/// showed the transcribe model delivers its entire result in one SSE lump anyway,
-/// so streaming buys nothing but parsing complexity today. The bidi live model is the future streaming path.
+/// Low-level Gemini API client over `/v1beta/interactions`.
 public actor GeminiClient {
     private let session: URLSession
     private let apiKey: @Sendable () -> String?
@@ -68,56 +62,7 @@ public actor GeminiClient {
 
     // MARK: - Calls
 
-    /// Audio-only request. The transcribe models ignore prompts, and
-    /// audioTranscriptionConfig.wordTimestamp MUST be true or the transcript
-    /// comes back empty.
-    public func transcribe(
-        flacData: Data, model: String, endpoint: URL, deadline: TimeInterval,
-        customVocabulary: [String] = []
-    ) async throws -> String {
-        let parts: [[String: Any]] = [
-            ["inline_data": ["mime_type": "audio/flac", "data": flacData.base64EncodedString()]],
-        ]
-        // NB: `mode` is NOT available here — it parses but returns an empty text
-        // part on this endpoint. wordTimestamp remains mandatory, and the two are
-        // mutually exclusive (400 together). customVocabulary does work, so the
-        // Dictionary keeps biasing the recogniser even on the legacy transport.
-        var audioConfig: [String: Any] = ["wordTimestamp": true, "diarization": false]
-        if !customVocabulary.isEmpty { audioConfig["customVocabulary"] = customVocabulary }
-        let body: [String: Any] = [
-            "contents": [["role": "user", "parts": parts]],
-            "generationConfig": [
-                "temperature": 0,
-                "audioTranscriptionConfig": audioConfig,
-            ],
-        ]
-        return try await generateContent(body: body, model: model, endpoint: endpoint, deadline: deadline)
-    }
-
-    /// Text-only cleanup call (flash-lite class, thinking minimized).
-    /// The thinking knob differs by model generation (probed live):
-    ///  - gemini-2.x: `thinkingConfig.thinkingBudget: 0`
-    ///  - gemini-3.x+: `thinkingConfig.thinkingLevel: "low"` (thinkingBudget → 400;
-    ///    bare/top-level thinkingLevel → 400; "low" measured faster and more
-    ///    consistent than "minimal" on our eval set)
-    public func cleanup(prompt: String, model: String, endpoint: URL, deadline: TimeInterval) async throws -> String {
-        let thinkingConfig: [String: Any] = model.hasPrefix("gemini-2")
-            ? ["thinkingBudget": 0]
-            : ["thinkingLevel": "low"]
-        let body: [String: Any] = [
-            "contents": [[
-                "role": "user",
-                "parts": [["text": prompt]],
-            ]],
-            "generationConfig": [
-                "temperature": 0,
-                "thinkingConfig": thinkingConfig,
-            ],
-        ]
-        return try await generateContent(body: body, model: model, endpoint: endpoint, deadline: deadline)
-    }
-
-    /// Cheap key validation for onboarding/Settings.
+    /// Cheap key validation for setup/Settings.
     /// Why a key check failed, because "false" is not enough to act on.
     ///
     /// Onboarding must let someone past a check it could not perform (a captive
@@ -171,33 +116,14 @@ public actor GeminiClient {
 
     // MARK: - Core
 
-    /// Thin parser over `post` — the classic `candidates/content/parts` envelope.
-    private func generateContent(body: [String: Any], model: String, endpoint: URL, deadline: TimeInterval) async throws -> String {
-        let data = try await post(
-            path: "v1beta/models/\(model):generateContent",
-            body: try JSONSerialization.data(withJSONObject: body),
-            endpoint: endpoint, deadline: deadline, modelLabel: model
-        )
-        return try Self.extractText(from: data)
-    }
-
-    /// Shared transport for EVERY Gemini call: auth, the true wall-clock deadline,
-    /// and the HTTP status → TranscriptionError mapping. That mapping must never
-    /// fork per-endpoint — RetryQueue branches on `.rateLimitedDaily` vs
-    /// `.rateLimitedTransient` to decide between "keep this row queued forever"
-    /// and "mark it failed", so two copies would drift into a data-loss bug.
+    /// Shared transport for Gemini calls: auth, the true wall-clock deadline,
+    /// and the HTTP status → TranscriptionError mapping.
     private func post(
         path: String,
         body: Data,
         endpoint: URL,
         deadline: TimeInterval,
         modelLabel: String,
-        /// False when the model is named in the BODY rather than the URL path
-        /// (interactions). A 403/404 there is about the ENDPOINT, not the model,
-        /// so reporting "your key can't use this model" would send the user to
-        /// the wrong fix — especially since onboarding's preflight GETs the model
-        /// resource and passes for exactly that user.
-        modelIsInPath: Bool = true,
         isRetryAfter429: Bool = false
     ) async throws -> Data {
         let url = endpoint.appendingPathComponent(path)
@@ -238,25 +164,16 @@ public actor GeminiClient {
         case 401:
             throw TranscriptionError.auth
         case 403, 404:
-            // Key authenticated but this model is not available to it — gated,
-            // renamed, or unknown. "Fix your key" would misdirect — name the
-            // model instead.
             let message = Self.errorMessage(from: data)
             Log.transcription.error("GeminiClient: \(http.statusCode) on \(path, privacy: .public) (\(modelLabel, privacy: .public)) — \(message ?? "no detail", privacy: .private)")
-            guard modelIsInPath else {
-                // The transcription endpoint itself is unreachable for this key.
-                // Retryable, and the copy points at the Advanced escape hatch
-                // rather than at a model the key demonstrably can reach.
-                throw TranscriptionError.network("interactions_unavailable_\(http.statusCode)")
-            }
-            throw TranscriptionError.modelUnavailable(model: modelLabel, detail: message)
+            throw TranscriptionError.network("interactions_unavailable_\(http.statusCode)")
         case 429:
             // F5: per-minute throttles carry a short retryDelay — honor it once.
             if !isRetryAfter429, let delay = Self.retryDelaySeconds(from: data, headers: http), delay <= 8 {
                 Log.transcription.info("GeminiClient: 429 with retryDelay \(delay, format: .fixed(precision: 1))s — waiting once")
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 return try await post(path: path, body: body, endpoint: endpoint, deadline: deadline,
-                                      modelLabel: modelLabel, modelIsInPath: modelIsInPath, isRetryAfter429: true)
+                                      modelLabel: modelLabel, isRetryAfter429: true)
             }
             // Only a real daily/hard quota is terminal; a per-minute throttle
             // (or an unparseable body) clears on its own and stays retryable.
@@ -311,7 +228,7 @@ public actor GeminiClient {
         let data = try await post(
             path: "v1beta/interactions",
             body: try JSONSerialization.data(withJSONObject: body),
-            endpoint: endpoint, deadline: deadline, modelLabel: model, modelIsInPath: false
+            endpoint: endpoint, deadline: deadline, modelLabel: model
         )
         return try Self.extractInteractionText(from: data)
     }
@@ -420,32 +337,8 @@ public actor GeminiClient {
 
     // MARK: - Response parsing (pure, tested)
 
-    static func extractText(from data: Data) throws -> String {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw TranscriptionError.network("unparseable_response")
-        }
-        if let feedback = json["promptFeedback"] as? [String: Any],
-           feedback["blockReason"] != nil {
-            throw TranscriptionError.safetyBlocked
-        }
-        guard let candidates = json["candidates"] as? [[String: Any]], let first = candidates.first else {
-            throw TranscriptionError.network("no_candidates")
-        }
-        if let finish = first["finishReason"] as? String, finish == "SAFETY" {
-            throw TranscriptionError.safetyBlocked
-        }
-        let parts = (first["content"] as? [String: Any])?["parts"] as? [[String: Any]] ?? []
-        let text = parts.compactMap { $0["text"] as? String }.joined()
-        return text
-    }
-
-    /// The two endpoints do NOT share an error envelope, measured 2026-08-20:
-    ///   :generateContent  bad key  -> {"error":{...}}
-    ///   /v1beta/interactions        -> [{"error":{...}}]   (array-wrapped)
-    ///   :generateContent  bad model -> {"code":404,"status":"NOT_FOUND"}
-    ///   /v1beta/interactions        -> {"code":"not_found"} (String code, no status)
-    /// Casting straight to [String: Any] loses the message on the array form and
-    /// the user gets a bare "http_400" instead of "API key not valid".
+    /// Interactions can return array-wrapped error objects (`[{"error": ...}]`)
+    /// or plain objects (`{"error": ...}`).
     static func errorMessage(from data: Data) -> String? {
         let root = try? JSONSerialization.jsonObject(with: data)
         let object: [String: Any]?

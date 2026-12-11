@@ -89,19 +89,4 @@ public enum KeychainStore {
         }
         return deleted
     }
-
-    /// Dev bootstrap until onboarding (M7): if ~/.config/jot/apikey.dev
-    /// exists, migrate its contents into the Keychain and DELETE the file. Lets
-    /// contributors seed a key without any UI, without leaving plaintext behind.
-    public static func migrateDevKeyFileIfPresent() {
-        let fileURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/jot/apikey.dev")
-        guard let raw = try? String(contentsOf: fileURL, encoding: .utf8) else { return }
-        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return }
-        if saveAPIKey(key) {
-            try? FileManager.default.removeItem(at: fileURL)
-            Log.permissions.info("KeychainStore: migrated dev key file into Keychain (file deleted)")
-        }
-    }
 }

@@ -16,17 +16,8 @@ import Foundation
 
 public extension Notification.Name {
     /// Posted after any SettingsStore write and after Keychain API-key writes,
-    /// with `object` = the key ("showIdleIndicator", "apiKey", …). Runtime
-    /// surfaces that render a setting (pill, status line, hotkey engine) observe
-    /// this so toggles take effect the moment they're flipped — never "on the
-    /// next unrelated transition". (gateTrips bookkeeping is exempt: nothing
-    /// renders it.)
+    /// with `object` = the key.
     static let gtSettingDidChange = Notification.Name("com.ulfschulze.jot.setting-changed")
-
-    /// Posted when the gate auto-disables the opt-in tone pass (3 trips in 24h)
-    /// so the app can tell the user instead of silently dropping it. Native smart
-    /// transcription is unaffected — the user loses an extra, not their words.
-    static let gtSmartFormattingAutoDegraded = Notification.Name("com.ulfschulze.jot.auto-degraded")
 }
 
 /// UserDefaults-backed settings (M3 minimal; the Settings UI lands at M7).
@@ -79,9 +70,6 @@ public struct SettingsStore: Sendable {
         if let model = trimmed("liveModelOverride") {
             config.liveModel = model
         }
-        if let model = trimmed("cleanupModelOverride") {
-            config.cleanupModel = model
-        }
         return config
     }
 
@@ -118,76 +106,15 @@ public struct SettingsStore: Sendable {
         (Self.defaults.string(forKey: "hotkeyKey")).flatMap(HotkeyKey.init(rawValue:)) ?? .fn
     }
 
-    // MARK: - Formatting policy
+    // MARK: - Transcription mode
 
-    /// How a dictation gets formatted. Two independent flags rather than a
-    /// three-valued enum, because all four combinations are meaningful — in
-    /// particular (nativeSmart: false, cleanupPass: true) is the exact pipeline
-    /// Jot shipped before native smart existed, and that is the configuration you
-    /// want reachable if smart mode ever regresses server-side.
-    public struct FormattingPolicy: Equatable, Sendable {
-        public var nativeSmart: Bool
-        public var cleanupPass: Bool
-
-        public init(nativeSmart: Bool, cleanupPass: Bool) {
-            self.nativeSmart = nativeSmart
-            self.cleanupPass = cleanupPass
-        }
-
-        public var mode: GeminiClient.TranscriptionMode { nativeSmart ? .smart : .verbatim }
-        /// The gate only has a real reference to compare against when a second
-        /// model actually rewrote the text.
-        public var runsValidationGate: Bool { cleanupPass }
-    }
-
-    public var formattingPolicy: FormattingPolicy {
-        FormattingPolicy(
-            nativeSmart: Self.defaults.object(forKey: "smartTranscription") as? Bool ?? true,
-            cleanupPass: Self.defaults.object(forKey: "smartCleanupPass") as? Bool ?? false
-        )
-    }
-
-    /// Native `mode: "smart"` — the default transcription path.
+    /// Native `mode: "smart"` transcription (off = verbatim).
     public var smartTranscriptionEnabled: Bool {
         Self.defaults.object(forKey: "smartTranscription") as? Bool ?? true
     }
 
     public func setSmartTranscription(_ enabled: Bool) {
         Self.set(enabled, forKey: "smartTranscription")
-    }
-
-    /// The opt-in second pass through the cleanup model — this is what carries
-    /// per-app tone. Off by default: it costs a round trip and sends the
-    /// transcript text a second time.
-    public var smartCleanupPassEnabled: Bool {
-        Self.defaults.object(forKey: "smartCleanupPass") as? Bool ?? false
-    }
-
-    public func setSmartCleanupPass(_ enabled: Bool) {
-        if enabled {
-            // A deliberate re-enable is a clean slate. This moved here with the
-            // gate counter: auto-degrade now switches THIS flag off, so leaving
-            // the clear on setSmartFormatting would resurrect the bug where one
-            // stale trip inside the old 24h window instantly re-degrades.
-            Self.defaults.removeObject(forKey: "gateTrips")
-        }
-        Self.set(enabled, forKey: "smartCleanupPass")
-    }
-
-    /// Escape hatch back to the pre-native-smart transport.
-    ///
-    /// `/v1beta/interactions` is days old. For the cost of one settings row, a
-    /// server-side regression in smart mode becomes something a user can switch
-    /// off rather than something that needs a hotfix release. Smart formatting is
-    /// unavailable on the legacy endpoint (`mode` returns an empty transcript
-    /// there), so this necessarily means verbatim + the optional tone pass.
-    /// Remove once native smart has a clean dogfood run.
-    public var usesLegacyTranscribeEndpoint: Bool {
-        Self.defaults.bool(forKey: "legacyTranscribeEndpoint")
-    }
-
-    public func setLegacyTranscribeEndpoint(_ enabled: Bool) {
-        Self.set(enabled, forKey: "legacyTranscribeEndpoint")
     }
 
     public func setHotkeyKey(_ key: HotkeyKey) {
@@ -229,19 +156,13 @@ public struct SettingsStore: Sendable {
         Self.set(enabled, forKey: "liveTranscription")
     }
 
-    /// Live needs the interactions-era transport; the legacy escape hatch is a
-    /// different endpoint entirely. Rather than let the two contradict each other
-    /// silently, the hatch wins and live stands down.
-    public var liveTranscriptionActive: Bool {
-        liveTranscription && !usesLegacyTranscribeEndpoint
-    }
+    public var liveTranscriptionActive: Bool { liveTranscription }
 
     // Raw override values for the Settings UI — panes must not duplicate the
     // defaults keys (a rename would silently desync display from effect).
     public var endpointOverride: String? { Self.defaults.string(forKey: "endpointOverride") }
     public var transcribeModelOverride: String? { Self.defaults.string(forKey: "transcribeModelOverride") }
     public var liveModelOverride: String? { Self.defaults.string(forKey: "liveModelOverride") }
-    public var cleanupModelOverride: String? { Self.defaults.string(forKey: "cleanupModelOverride") }
 
     public func setEndpointOverride(_ raw: String?) {
         Self.set(raw, forKey: "endpointOverride")
@@ -259,10 +180,6 @@ public struct SettingsStore: Sendable {
         }
     }
 
-    public func setCleanupModelOverride(_ raw: String?) {
-        Self.set(raw, forKey: "cleanupModelOverride")
-    }
-
     /// Days to keep audio files (transcripts are kept until deleted). 0 = forever.
     public var audioRetentionDays: Int {
         Self.defaults.object(forKey: "audioRetentionDays") as? Int ?? 7
@@ -270,14 +187,5 @@ public struct SettingsStore: Sendable {
 
     public func setAudioRetentionDays(_ days: Int) {
         Self.set(days, forKey: "audioRetentionDays")
-    }
-
-    /// Auto-degrade bookkeeping (F11): ≥3 gate trips in 24h ⇒ verbatim by default.
-    public func recordGateTrip(now: Date = Date()) -> Int {
-        var trips = (Self.defaults.array(forKey: "gateTrips") as? [Date]) ?? []
-        trips = trips.filter { now.timeIntervalSince($0) < 86_400 }
-        trips.append(now)
-        Self.defaults.set(trips, forKey: "gateTrips")
-        return trips.count
     }
 }

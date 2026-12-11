@@ -301,7 +301,6 @@ struct DictationPane: View {
     private let settings = SettingsStore()
     @State private var sounds = SettingsStore().soundsEnabled
     @State private var smartTranscription = SettingsStore().smartTranscriptionEnabled
-    @State private var cleanupPass = SettingsStore().smartCleanupPassEnabled
     @State private var showIdleDot = SettingsStore().showIdleIndicator
     @State private var noiseHandling = SettingsStore().experimentalNoiseHandling
     @State private var liveTranscription = SettingsStore().liveTranscription
@@ -323,15 +322,10 @@ struct DictationPane: View {
                         settings.setSmartTranscription(enabled)
                     }
             } footer: {
-                Text("Removes filler words and applies self-corrections (\"at 2 — actually 3\") as it transcribes. Off = word for word — unless tone matching below is on, which rewrites either way.")
+                Text("Removes filler words and applies self-corrections (\"at 2 — actually 3\") as it transcribes. Off = word for word.")
             }
 
             Section {
-                Toggle("Match tone to the app you're in", isOn: $cleanupPass)
-                    .onChange(of: cleanupPass) { _, enabled in
-                        guard enabled != settings.smartCleanupPassEnabled else { return }
-                        settings.setSmartCleanupPass(enabled)
-                    }
                 Toggle("Better hearing in loud rooms", isOn: $noiseHandling)
                     .onChange(of: noiseHandling) { _, enabled in
                         settings.setExperimentalNoiseHandling(enabled)
@@ -339,30 +333,15 @@ struct DictationPane: View {
                 Toggle("Live transcription", isOn: $liveTranscription)
                     .onChange(of: liveTranscription) { _, enabled in
                         settings.setLiveTranscription(enabled)
-                        // Switching it on is an explicit "try again" — clear the
-                        // streak that suppressed it, but keep the history so the
-                        // footer still tells the truth about how it has gone.
                         if enabled { LiveStats().clearStreak() }
                     }
-                    // The legacy transport is a different endpoint entirely, so
-                    // live cannot run alongside it. Disabling the control says so;
-                    // leaving it tappable but inert is the exact silent no-op this
-                    // app keeps writing comments about.
-                    .disabled(settings.usesLegacyTranscribeEndpoint)
             } header: {
                 Text("Experimental")
             } footer: {
-                if settings.usesLegacyTranscribeEndpoint {
-                    Text("Live transcription is unavailable while the legacy transcription endpoint is on in Advanced.")
-                } else {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Tone runs a second model over the transcript so email reads like email and chat like chat — it adds about half a second and sends the transcript text once more. Loud rooms judges your voice against the actual room noise instead of a fixed level. Live streams your voice as you speak instead of uploading at the end — if the connection stumbles it quietly falls back to the normal upload, so nothing is ever lost. All off by default.")
-                        // Live failing is invisible by design — it just looks like
-                        // a slower dictation — so without this the question "is it
-                        // actually working?" has no answer.
-                        if let summary = LiveStats().summary {
-                            Text(summary)
-                        }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Loud rooms judges your voice against the actual room noise instead of a fixed level. Live streams your voice as you speak instead of uploading at the end — if the connection stumbles it quietly falls back to the normal upload, so nothing is ever lost.")
+                    if let summary = LiveStats().summary {
+                        Text(summary)
                     }
                 }
             }
@@ -374,13 +353,6 @@ struct DictationPane: View {
             if note.object as? String == "liveTranscription" {
                 liveTranscription = settings.liveTranscription
             }
-            // Auto-degrade flips this one off after three gate trips, so a stale
-            // ON toggle would make the user's next tap a silent no-op.
-            if note.object as? String == "smartCleanupPass" {
-                cleanupPass = settings.smartCleanupPassEnabled
-            }
-            // jot://set drives this headlessly in DEBUG — the pane must not show
-            // a stale toggle after the flag moved underneath it.
             if note.object as? String == "experimentalNoiseHandling" {
                 noiseHandling = settings.experimentalNoiseHandling
             }
@@ -421,9 +393,8 @@ struct PrivacyPane: View {
 
             Section {
                 LabeledContent("Audio") { Text("Sent to the Gemini API with your key") }
-                LabeledContent("Transcript text") { Text("Only if tone matching is on — otherwise it never leaves") }
                 LabeledContent("Dictionary terms") { Text("Sent with the audio, so names are spelled right as you speak") }
-                LabeledContent("Everything else") { Text("Never leaves this Mac") }
+                LabeledContent("Transcripts & everything else") { Text("Never leaves this Mac") }
             } header: {
                 Text("What leaves your Mac")
             } footer: {
@@ -457,7 +428,6 @@ struct AdvancedPane: View {
     @State private var endpoint = SettingsStore().endpointOverride ?? ""
     @State private var transcribeModel = SettingsStore().transcribeModelOverride ?? ""
     @State private var liveModel = SettingsStore().liveModelOverride ?? ""
-    @State private var cleanupModel = SettingsStore().cleanupModelOverride ?? ""
 
     enum KeyStatus { case missing, stored, validating, valid, invalid, saveFailed, savedOffline }
 
@@ -469,7 +439,6 @@ struct AdvancedPane: View {
         let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         return !trimmed.isEmpty && SettingsStore.usableEndpointURL(trimmed) == nil
     }
-    @State private var legacyEndpoint = SettingsStore().usesLegacyTranscribeEndpoint
 
     var body: some View {
         Form {
@@ -538,26 +507,10 @@ struct AdvancedPane: View {
                         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
                         settings.setLiveModelOverride(trimmed.isEmpty ? nil : trimmed)
                     }
-                TextField("Formatting model", text: $cleanupModel,
-                          prompt: Text(Self.defaultConfig.cleanupModel))
-                    .font(JotUI.TypeScale.code)
-                    .onChange(of: cleanupModel) { _, value in
-                        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                        settings.setCleanupModelOverride(trimmed.isEmpty ? nil : trimmed)
-                    }
             } header: {
                 Text("Model overrides")
             } footer: {
-                Text("Preview models get renamed — override here if a model 404s. Leave blank for defaults — every edit saves as you type.")
-            }
-
-            Section {
-                Toggle("Use the previous transcription endpoint", isOn: $legacyEndpoint)
-                    .onChange(of: legacyEndpoint) { _, enabled in
-                        settings.setLegacyTranscribeEndpoint(enabled)
-                    }
-            } footer: {
-                Text("Jot transcribes through Gemini's newer interactions endpoint, which is what makes Smart transcription possible. If it starts misbehaving, this switches back to the older one — transcription still works, but it will be word-for-word and Smart transcription will have no effect.")
+                Text("Override here if a model is renamed. Leave blank for defaults — every edit saves as you type.")
             }
         }
         // Key saved elsewhere (onboarding, dev-file migration) while this pane is

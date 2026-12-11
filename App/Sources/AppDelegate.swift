@@ -38,12 +38,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // didFinishLaunching — registering in did- silently dropped any
         // jot:// URL that cold-launched the app (production pass 2).
         registerURLHandler()
-        // Before ANYTHING reads the Keychain, defaults, or History: carry over
-        // everything from the app's pre-rename identity.
-        LegacyMigration.runIfNeeded()
-        // AFTER LegacyMigration: smartFormatting is in its key list and has to be
-        // pulled out of the old defaults domain before this reads it.
-        FormattingSettingsMigration.runIfNeeded()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -166,8 +160,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "doubleTapLock": settings.setDoubleTapLock(value)
         case "experimentalNoiseHandling": settings.setExperimentalNoiseHandling(value)
         case "smartTranscription": settings.setSmartTranscription(value)
-        case "smartCleanupPass": settings.setSmartCleanupPass(value)
-        case "legacyTranscribeEndpoint": settings.setLegacyTranscribeEndpoint(value)
         default: Log.session.warning("debug set: unknown key \(key, privacy: .public)")
         }
     }

@@ -88,7 +88,6 @@ final class DictationController {
     }
 
     init() {
-        KeychainStore.migrateDevKeyFileIfPresent()
         let client = GeminiClient(apiKey: { KeychainStore.loadAPIKey() })
         let service = GeminiTranscriptionService(client: client)
         transcriptionService = service
@@ -161,22 +160,6 @@ final class DictationController {
                 self?.applySettingChange(key: note.object as? String)
             }
         }
-        // Auto-degrade must never be silent: the user's next dictations arrive
-        // verbatim, and they deserve to know why and where to turn it back on.
-        NotificationCenter.default.addObserver(forName: .gtSmartFormattingAutoDegraded, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                // Deferred: this fires MID-SESSION (inside the cleanup call) and a
-                // direct notice would be stomped by the session's own transitions.
-                // Don't assert what we haven't read: with Smart transcription off,
-                // or on the legacy endpoint, "still on" would be a lie.
-                let settings = SettingsStore()
-                let stillSmart = settings.smartTranscriptionEnabled && !settings.usesLegacyTranscribeEndpoint
-                let tail = stillSmart
-                    ? "Smart transcription is still on."
-                    : "Re-enable it in Settings → Dictation."
-                self?.showBackgroundNotice("Turned off tone matching — the second model kept misfiring. \(tail)", for: 5.0, sound: nil)
-            }
-        }
 
         // A prewarmed graph is bound to the device it was built for — rebuild it
         // the moment the input moves, so the first dictation on new AirPods is
@@ -242,11 +225,6 @@ final class DictationController {
                 warmEngines.prewarmNext()
             }
             hud.show()
-            // Only now does a pill exist to paint into. Called here rather than in
-            // start() because the onboarding path never reaches activateEngine()
-            // until permissions are granted — and the migrating cohort is exactly
-            // the cohort that gets re-prompted.
-            announceSmartRestoredIfNeeded()
             // Idle time, not insert time: the one-time keyboard-layout
             // lookup otherwise lands between transcript-ready and ⌘V.
             Task { @MainActor in PasteInserter.warmKeyboardLayout() }
@@ -741,25 +719,6 @@ final class DictationController {
     /// must never hijack a live session's pill — they wait for it to end.
     /// Session-critical notices (cap warning, device change) still interrupt.
     private var pendingNotice: (message: String, seconds: TimeInterval, sound: EarconPlayer.Earcon?)?
-
-    /// The migration flips formatting back on for users the OLD auto-degrade had
-    /// switched off — they were degraded because the cleanup model was unreliable,
-    /// and native smart transcription is a different mechanism entirely. Telling
-    /// them is not optional: this codebase's rule is that auto-degrade must never
-    /// be silent, and silently UN-degrading is the same rule broken in the other
-    /// direction. Deferred, because it fires during launch.
-    private func announceSmartRestoredIfNeeded() {
-        let key = "shouldAnnounceSmartRestored"
-        guard UserDefaults.standard.bool(forKey: key) else { return }
-        UserDefaults.standard.removeObject(forKey: key)
-        // showBackgroundNotice, not showNotice: bind() replays the coordinator's
-        // current .idle state a moment after launch, which repaints the pill and
-        // would stomp a directly-shown notice.
-        showBackgroundNotice(
-            "Smart transcription is back on — the model does the formatting itself now.",
-            for: 5.0, sound: nil
-        )
-    }
 
     private func showBackgroundNotice(_ message: String, for seconds: TimeInterval, sound: EarconPlayer.Earcon?) {
         switch coordinator.state {

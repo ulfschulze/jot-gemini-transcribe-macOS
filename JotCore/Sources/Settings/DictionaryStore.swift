@@ -38,8 +38,6 @@ public struct DictionaryEntry: Codable, Equatable, Identifiable, Sendable {
 public struct DictionaryStore: Sendable {
     public static let transcriptionVocabularyLimit = 1_000
     public static let transcriptionVocabularyMaxBytes = 32_768
-    public static let promptVocabularyLimit = 100
-    public static let promptVocabularyMaxBytes = 2_048
 
     private static let key = "dictionaryEntries"
     private static let defaults = UserDefaults.standard
@@ -121,29 +119,13 @@ public struct DictionaryStore: Sendable {
                     .prefix(60)
             ).trimmingCharacters(in: .whitespaces)
             guard !clean.isEmpty else { continue }
-            // Match PromptV1's ", " delimiter so the rendered prompt stays within maxBytes.
+            // Count 2 delimiter bytes per subsequent term so joined size stays within maxBytes.
             let cost = clean.utf8.count + (out.isEmpty ? 0 : 2)
             guard used + cost <= maxBytes else { break } // truncate from the END: starred survive
             used += cost
             out.append(clean)
         }
         return out
-    }
-
-    /// Spelling hints for the prompt (top 10 with misspellings) — starred first,
-    /// matching vocabulary(): "Starred words are prioritized" must be true for
-    /// both prompt inputs, not just one.
-    public func spellings() -> [(wrong: String, right: String)] {
-        entries()
-            .sorted {
-                if $0.starred != $1.starred { return $0.starred }
-                return $0.createdAt > $1.createdAt
-            }
-            .compactMap { entry in
-                entry.misspelling.flatMap { $0.isEmpty ? nil : (wrong: $0, right: entry.term) }
-            }
-            .prefix(10)
-            .map { $0 }
     }
 
     /// Deterministic rules for the ReplacementEngine (ALL entries with misspellings).

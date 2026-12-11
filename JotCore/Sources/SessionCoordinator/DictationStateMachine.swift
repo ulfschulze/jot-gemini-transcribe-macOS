@@ -27,8 +27,6 @@ public enum DictationFailure: Equatable, Sendable {
     case network
     /// 401 — key invalid or revoked (F4/F19).
     case auth
-    /// 403/404 — key fine, model gated/renamed (points at Settings → Advanced).
-    case modelAccess
     /// 400 — permanent request failure.
     case badRequest
     /// 429 per-minute throttle — clears on its own, retryable from History.

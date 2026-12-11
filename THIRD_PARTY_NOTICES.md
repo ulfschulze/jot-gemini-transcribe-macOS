@@ -16,13 +16,6 @@
 - License: SIL Open Font License 1.1 — see `App/Resources/Fonts/GoogleSansCode/OFL-GoogleSansCode.txt`
 - Source: github.com/googlefonts/googlesans-code (release v7.001), unmodified.
 
-## Sounds
-
-None — no third-party audio ships in this app. The earcons are original works,
-synthesized from scratch by `scripts/generate-earcons.py` (sine fundamentals plus
-soft harmonics; no samples, no recorded material) and covered by this
-repository's Apache 2.0 license. See `App/Resources/Sounds/ATTRIBUTION.md`.
-
 ## Swift packages
 
 None — `JotCore` and `Jot` use only Apple system frameworks (e.g., SQLite3, Carbon/HIToolbox, AVFoundation, AppKit, SwiftUI, Security, Network).

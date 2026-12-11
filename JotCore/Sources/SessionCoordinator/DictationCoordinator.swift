@@ -45,9 +45,12 @@ public final class DictationCoordinator: ObservableObject {
         public var peakLevel: Float = 1.0
     }
 
-    /// Below this metered peak the user simply didn't speak (F9b). Scale matches
-    /// AudioCaptureEngine's onLevel; whisper-quiet speech peaks well above it.
+    /// Below this metered peak, an empty transcript from the API is classified
+    /// as silence rather than a dropped-transcript failure (F9b).
     static let silencePeakThreshold: Float = 0.06
+    /// Confirmed digital silence (muted mic, zero input volume): safe to skip
+    /// upload locally without ever discarding quiet speech (1-LSB Int16 ≈ 0.0055).
+    static let digitalSilencePeakThreshold: Float = 0.001
     /// Clips shorter than this can't contain a word — never sent to the API
     /// (dogfood: a 0.19s blip got uploaded, errored, and showed as Failed).
     static let minimumSendableDuration: Double = 0.4
@@ -523,7 +526,7 @@ public final class DictationCoordinator: ObservableObject {
             self.session = nil
             return
         }
-        session.peakLevel = result.peakLevel
+        session.peakLevel = result.peakIsTrustworthy ? result.peakLevel : 1.0
         self.session = session
         updateMeta {
             $0.status = .recorded
@@ -540,10 +543,10 @@ public final class DictationCoordinator: ObservableObject {
             return
         }
         // Digital silence (muted mic, zero input volume) can't transcribe either;
-        // unmeasured loudness still uploads so we never discard real speech.
+        // quiet speech and unmeasured loudness always upload so we never discard words.
         if !result.peakIsTrustworthy {
             Log.audio.info("peak unmeasured — uploading rather than guessing silence")
-        } else if result.peakLevel < Self.silencePeakThreshold {
+        } else if result.peakLevel <= Self.digitalSilencePeakThreshold {
             apply(.silenceOnly)
             discardSessionArtifacts()
             self.session = nil
@@ -651,9 +654,6 @@ public final class DictationCoordinator: ObservableObject {
         case .offline: failure = .network; code = "offline" // handled above
         case .badRequest(let message):
             failure = .badRequest; code = "bad_request"; detail = message
-        case .modelUnavailable(let model, let message):
-            failure = .modelAccess; code = "model"
-            detail = message ?? "model \(model) not accessible"
         case .network: failure = .network; code = "network"
         case .auth: failure = .auth; code = "auth"
         case .rateLimitedDaily: failure = .quotaExhausted; code = "quota"

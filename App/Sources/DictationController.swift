@@ -18,8 +18,8 @@ import AVFoundation
 import Combine
 import JotCore
 
-/// App-side glue: EventTapEngine → DictationCoordinator → pill HUD + earcons +
-/// status item. All HUD timing lives here (experience spec is canonical).
+/// App-side glue: EventTapEngine → DictationCoordinator → pill HUD + status
+/// item. All HUD timing lives here (experience spec is canonical).
 @MainActor
 final class DictationController {
     let coordinator: DictationCoordinator
@@ -567,7 +567,7 @@ final class DictationController {
             stopElapsedTimer()
             // Key/permission problems persist beyond the toast — the menu bar
             // icon carries the attention state until resolved (audit L12).
-            onStatusItemState?(failure == .auth || failure == .modelAccess ? .attention : .idle)
+            onStatusItemState?(failure == .auth ? .attention : .idle)
             showError(Self.copy(for: failure))
         }
     }
@@ -717,10 +717,6 @@ final class DictationController {
             return KeychainStore.loadAPIKey() == nil
                 ? "Add your Gemini API key in Settings — recording saved to History"
                 : "API key isn't working — saved to History"
-        case .modelAccess:
-            return SettingsStore().transcribeModelOverride != nil
-                ? "That model isn't available to your key — check Settings → Advanced. Saved to History"
-                : "Your key can't use the transcription model yet — recording saved to History"
         case .badRequest: return "Gemini rejected the request — saved to History"
         case .rateLimited: return "Rate limited — History will retry it shortly"
         case .noMicrophone: return "No microphone found — connect one to dictate"

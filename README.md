@@ -40,9 +40,8 @@ The key is rebindable in Settings → General if `fn` is spoken for.
 
 ## What makes it different
 
-**It follows a change of mind.** Say *"let's meet at 1pm — actually, no, make it
-2pm"* and Jot writes **"Let's meet at 2pm."** That is the whole pitch, and
-onboarding makes you do it once so you believe it.
+**It follows a change of mind.** With Smart transcription on, say *"let's meet
+at 1pm — actually, no, make it 2pm"* and Jot writes **"Let's meet at 2pm."**
 
 **It never loses your words.** Audio goes to disk from the first millisecond, so
 a crash, a `kill -9`, or a flat battery costs you nothing — the recording is
@@ -57,8 +56,7 @@ line of the code that talks to it. See [PRIVACY.md](docs/PRIVACY.md).
 
 **Your jargon, spelled right.** Names and product terms go in the Dictionary and
 ride along with the audio, so the model hears "Kubernetes" instead of guessing
-"cooper netties" — corrected at the source, not patched afterwards. Tone matching for
-email vs. chat vs. code is available too, in Settings → Dictation.
+"cooper netties" — corrected at the source, not patched afterwards.
 
 ## Install
 
@@ -71,12 +69,12 @@ email vs. chat vs. code is available too, in Settings → Dictation.
 <img src="docs/images/installer.png" width="480" alt="Drag Jot to Applications">
 </div>
 
-Setup takes about two minutes and the app walks you through it:
+Setup is a single checklist:
 
 1. **Paste a Gemini API key** — get one at
    [Google AI Studio](https://aistudio.google.com/apikey). It is stored in your
    macOS Keychain and only ever sent to Google.
-2. **Allow the microphone** — say hello and it advances by itself.
+2. **Allow the microphone** and pick your input device.
 3. **Allow Accessibility** — macOS requires this for any app that types into
    another app.
 4. **Hold `fn` and talk.**
@@ -87,17 +85,16 @@ typical dictation is a few seconds of audio. Jot itself is free and has no
 account.
 
 **Model:** Jot runs on Gemini's specialist transcription models,
-`gemini-transcribe-1` (batch) and `gemini-transcribe-live-1` (live streaming).
-Setup checks batch model access up front instead of failing on your first
-dictation.
+`gemini-transcribe-1` (batch via `/v1beta/interactions`) and
+`gemini-transcribe-live-1` (live WebSocket streaming). Both model names can be
+overridden in Settings → Advanced.
 
 ## How it works
 
 ```
 fn down ─▶ capture (CAF on disk from t=0) ─▶ fn up ─▶ FLAC ─▶ Gemini transcribe
                                                                     │
-   cursor ◀─ insert (AX → paste → clipboard) ◀─ [validate ◀─ tone pass] ─┘
-                                              (optional, off by default)
+   cursor ◀─ insert (AX → paste → clipboard) ◀─ dictionary rules ───┘
                                                     │
                                               History (SQLite)
 ```
@@ -113,8 +110,6 @@ A few decisions worth knowing about, because they are what make it feel solid:
 - **Insertion is a ladder**: Accessibility API first (no clipboard involved), then
   a guarded paste that restores your clipboard, then a "copied — press ⌘V" chip.
   It never blind-pastes into an app that stole focus mid-flight.
-- **A validation gate** guards the optional tone pass, catching the classic failure where the model *answers*
-  your audio instead of transcribing it, and falls back to the raw transcript.
 - **The paths that can lose words are tested.** `JotCore` is a headless Swift
   package holding the state machine, hotkey grammar, audio, transcription,
   formatting, insertion and history — so the failure modes above are exercised
@@ -141,12 +136,12 @@ team instead: `./scripts/build.sh DEVELOPMENT_TEAM=XXXXXXXXXX`. Only release
 builds (`scripts/release.sh`) need a real Developer ID.
 
 ```
-App/            menu bar item, HUD pill, windows, design tokens, icon + sounds
+App/            menu bar item, HUD pill, windows, design tokens, icon
 JotCore/        all engine logic, headless and testable
   HotkeyEngine/     CGEventTap + the pure hold/lock/cancel grammar
   AudioEngine/      crash-safe CAF capture, device changes, prewarming
-  TranscriptionClient/  Gemini calls, timeouts, retries, FLAC
-  FormattingPipeline/   cleanup prompt, validation gate, dictionary rules
+  TranscriptionClient/  Gemini calls, live WebSocket, timeouts, retries, FLAC
+  FormattingPipeline/   dictionary rules and replacements
   InsertionEngine/      the AX → paste → clipboard ladder
   HistoryStore/         SQLite index, recovery, retry queue, retention
 scripts/        build, test, icon, DMG, release
@@ -158,7 +153,7 @@ Useful while hacking:
 ```bash
 # every surface is reachable headlessly
 open "jot://settings/about"      # or /general /dictation /privacy /advanced
-open "jot://history"  "jot://dictionary"  "jot://onboarding/5"
+open "jot://history"  "jot://dictionary"  "jot://onboarding"
 
 # watch it work
 log show --last 5m --info --predicate 'subsystem == "com.ulfschulze.jot"'
@@ -176,6 +171,5 @@ for the certificate setup.
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE). Bundled fonts (Google Sans Flex,
-Google Sans Code) are SIL OFL 1.1. The earcons are original works covered by the
-same Apache 2.0 license. Details in
+Google Sans Code) are SIL OFL 1.1. Details in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

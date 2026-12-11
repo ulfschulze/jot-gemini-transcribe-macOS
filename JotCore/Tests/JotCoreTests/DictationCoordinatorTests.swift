@@ -657,38 +657,50 @@ final class DictationCoordinatorTests: XCTestCase {
 
     // Silence is judged by audio energy, not duration (F9a vs F9b — dogfood bug).
 
+    private func runCaptureSession(
+        _ result: AudioCaptureResult,
+        transcription: FakeTranscription = FakeTranscription()
+    ) async -> (state: DictationState, discarded: [UUID]) {
+        let c = makeCoordinator(transcription: transcription)
+        var discarded: [UUID] = []
+        c.onSessionDiscard = { discarded.append($0) }
+        capture.result = result
+        c.handle(.begin)
+        await pump()
+        c.handle(.finalize)
+        await settle()
+        return (c.state, discarded)
+    }
+
     func testQuietLongHoldIsNoSpeechNotFailed() async {
         var t = FakeTranscription()
         t.result = .failure(.emptyTranscript)
-        let c = makeCoordinator(transcription: t)
-        c.handle(.begin)
-        capture.result = AudioCaptureResult(framesWritten: 48_000, durationSeconds: 3.0, peakLevel: 0.01)
-        c.handle(.finalize)
-        await settle()
-        XCTAssertEqual(c.state, .done(.silent), "a quiet 3s hold is 'no speech', never Failed")
+        let outcome = await runCaptureSession(
+            AudioCaptureResult(framesWritten: 48_000, durationSeconds: 3.0, peakLevel: 0.01),
+            transcription: t
+        )
+        XCTAssertEqual(outcome.state, .done(.silent), "a quiet 3s hold is 'no speech', never Failed")
     }
 
     func testLoudShortUtteranceWithEmptyTranscriptIsAFailure() async {
         // Audit #13: a loud 1s "Hi!" that comes back empty is a dropped transcript.
         var t = FakeTranscription()
         t.result = .failure(.emptyTranscript)
-        let c = makeCoordinator(transcription: t)
-        c.handle(.begin)
-        capture.result = AudioCaptureResult(framesWritten: 16_000, durationSeconds: 1.0, peakLevel: 0.6)
-        c.handle(.finalize)
-        await settle()
-        XCTAssertEqual(c.state, .failed(.validation), "speech energy + no transcript = retryable failure")
+        let outcome = await runCaptureSession(
+            AudioCaptureResult(framesWritten: 16_000, durationSeconds: 1.0, peakLevel: 0.6),
+            transcription: t
+        )
+        XCTAssertEqual(outcome.state, .failed(.validation), "speech energy + no transcript = retryable failure")
     }
 
     func testEmptyTranscriptWithSpeechEnergyIsARealFailure() async {
         var t = FakeTranscription()
         t.result = .failure(.emptyTranscript)
-        let c = makeCoordinator(transcription: t)
-        c.handle(.begin)
-        capture.result = AudioCaptureResult(framesWritten: 48_000, durationSeconds: 3.0, peakLevel: 0.5)
-        c.handle(.finalize)
-        await settle()
-        XCTAssertEqual(c.state, .failed(.validation), "speech energy + no transcript = retryable failure")
+        let outcome = await runCaptureSession(
+            AudioCaptureResult(framesWritten: 48_000, durationSeconds: 3.0, peakLevel: 0.5),
+            transcription: t
+        )
+        XCTAssertEqual(outcome.state, .failed(.validation), "speech energy + no transcript = retryable failure")
     }
 
     func testClipboardFallbackOutcome() async {
@@ -723,18 +735,48 @@ final class DictationCoordinatorTests: XCTestCase {
     /// Nothing measured the loudness at all ⇒ upload. A wasted round-trip costs a
     /// fraction of a cent; a discarded session costs the words.
     func testUnmeasuredPeakIsTreatedAsSpeech() async {
-        let c = makeCoordinator()
-        var discarded: [UUID] = []
-        c.onSessionDiscard = { discarded.append($0) }
-        capture.result = AudioCaptureResult(
+        let outcome = await runCaptureSession(AudioCaptureResult(
             framesWritten: 16_000, durationSeconds: 1.0,
             peakLevel: 0, writtenPeakLevel: 0, peakIsTrustworthy: false
+        ))
+        XCTAssertTrue(outcome.discarded.isEmpty, "unknown loudness must never be read as silence")
+        XCTAssertEqual(outcome.state, .done(.inserted))
+    }
+
+    /// Quiet speech (e.g. peak 0.03 in a quiet room) must never be destructively
+    /// discarded before transcription — only confirmed digital silence skips upload.
+    func testQuietSpeechIsNotDiscardedPreUpload() async {
+        let outcome = await runCaptureSession(AudioCaptureResult(
+            framesWritten: 16_000, durationSeconds: 1.0, peakLevel: 0.03
+        ))
+        XCTAssertTrue(outcome.discarded.isEmpty, "quiet speech must be sent for transcription, not discarded")
+        XCTAssertEqual(outcome.state, .done(.inserted))
+    }
+
+    /// Confirmed digital silence (muted mic / all-zero samples) still discards
+    /// locally without burning an API round-trip.
+    func testDigitalSilenceIsDiscardedPreUpload() async {
+        let outcome = await runCaptureSession(AudioCaptureResult(
+            framesWritten: 16_000, durationSeconds: 1.0,
+            peakLevel: 0, writtenPeakLevel: 0, peakIsTrustworthy: true
+        ))
+        XCTAssertEqual(outcome.discarded.count, 1)
+        XCTAssertEqual(outcome.state, .done(.silent))
+    }
+
+    /// If metering was blind and the API returns an empty transcript, treat it as
+    /// a retryable failure rather than silently discarding audio of unknown loudness.
+    func testUnmeasuredPeakEmptyTranscriptIsNotDiscardedAsSilence() async {
+        var t = FakeTranscription()
+        t.result = .failure(.emptyTranscript)
+        let outcome = await runCaptureSession(
+            AudioCaptureResult(
+                framesWritten: 16_000, durationSeconds: 1.0,
+                peakLevel: 0, writtenPeakLevel: 0, peakIsTrustworthy: false
+            ),
+            transcription: t
         )
-        c.handle(.begin)
-        await pump()
-        c.handle(.finalize)
-        await settle()
-        XCTAssertTrue(discarded.isEmpty, "unknown loudness must never be read as silence")
-        XCTAssertEqual(c.state, .done(.inserted))
+        XCTAssertTrue(outcome.discarded.isEmpty)
+        XCTAssertEqual(outcome.state, .failed(.validation))
     }
 }

@@ -170,13 +170,6 @@ public final class RetryQueue {
                 // Account-level wall: NOT this row's fault. Keep its queued
                 // status untouched so the promise survives to the next drain.
                 return .blocked(error)
-            case .modelUnavailable(let model, let detail):
-                meta.status = .failed
-                meta.errorCode = "model"
-                meta.errorMessage = detail ?? "model \(model) not accessible"
-                meta.write(to: folder)
-                store.upsert(meta: meta, folder: folder)
-                return .failed
             case .badRequest(let message):
                 // Permanent (audit #3): mark failed so the queue never spins on it.
                 meta.status = .failed

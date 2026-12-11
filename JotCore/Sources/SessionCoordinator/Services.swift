@@ -40,9 +40,6 @@ public enum TranscriptionError: Error, Equatable, Sendable {
     case badRequest(String)
     /// 401 — the key itself was rejected.
     case auth
-    /// 403/404 — key is fine but this model is gated, renamed, or unknown.
-    /// Distinct from .auth: "fix your key" is the WRONG advice here.
-    case modelUnavailable(model: String, detail: String?)
     /// 429 that is a real daily/hard quota.
     case rateLimitedDaily
     /// 429 per-minute throttle — clears on its own; retryable.

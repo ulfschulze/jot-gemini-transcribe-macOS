@@ -17,6 +17,7 @@ import ApplicationServices
 import AVFoundation
 import Combine
 import CoreAudio
+import ServiceManagement
 import SwiftUI
 import JotCore
 
@@ -29,7 +30,7 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
     init(onFinished: @escaping () -> Void, onClosed: @escaping () -> Void) {
         self.onClosed = onClosed
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 500),
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 540),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -40,7 +41,13 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
         window.center()
         super.init(window: window)
         window.delegate = self
-        window.contentView = NSHostingView(rootView: SetupChecklistView(onFinished: onFinished))
+        window.contentView = NSHostingView(rootView: SetupChecklistView(
+            onAccessibilityGranted: { [weak self] in
+                NSApp.activate(ignoringOtherApps: true)
+                self?.window?.orderFrontRegardless()
+            },
+            onFinished: onFinished
+        ))
     }
 
     @available(*, unavailable)
@@ -52,6 +59,7 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
 }
 
 private struct SetupChecklistView: View {
+    let onAccessibilityGranted: () -> Void
     let onFinished: () -> Void
 
     @State private var apiKey = ""
@@ -62,15 +70,32 @@ private struct SetupChecklistView: View {
     @State private var axGranted = AXIsProcessTrusted()
     @State private var inputs: [AudioInputDevices.Device] = AudioInputDevices.list()
     @State private var selectedInput: AudioDeviceID? = AudioInputDevices.currentDefaultID()
+    @State private var hotkeyKey = SettingsStore().hotkeyKey
+    @State private var globeAction = FnUsageAdvisor.currentGlobeKeyAction()
+    @State private var karabinerPresent = FnUsageAdvisor.karabinerIsPresent()
+    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled || !SettingsStore().hasCompletedOnboarding
 
     private let poll = Timer.publish(every: 0.75, on: .main, in: .common).autoconnect()
+
+    private var trimmedKey: String {
+        apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var readyToFinish: Bool {
+        micGranted && axGranted && (keyStored || !trimmedKey.isEmpty)
+    }
+
+    private var primaryButtonTitle: String {
+        if validating { return "Checking…" }
+        return readyToFinish ? "Done" : "Continue later"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: JotUI.Spacing.m) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Set up Jot")
                     .font(JotUI.TypeScale.headline())
-                Text("Hold fn to dictate, tap Space while holding for hands-free, Esc to cancel.")
+                Text("Hold \(hotkeyKey.displayName) to dictate, tap Space while holding for hands-free, Esc to cancel.")
                     .font(JotUI.TypeScale.body())
                     .foregroundStyle(JotUI.Colors.onSurfaceVariant)
             }
@@ -81,8 +106,8 @@ private struct SetupChecklistView: View {
                         SecureField("Paste your Gemini API key", text: $apiKey,
                                     prompt: Text(keyStored ? "•••••••• (stored in Keychain)" : "AIza…"))
                             .font(JotUI.TypeScale.code)
-                        Button(validating ? "Checking…" : "Save") { saveKey() }
-                            .disabled(validating || apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button(validating ? "Checking…" : "Save") { saveKey(finishOnSuccess: false) }
+                            .disabled(validating || trimmedKey.isEmpty)
                     }
                     if let keyNote {
                         Text(keyNote)
@@ -125,17 +150,23 @@ private struct SetupChecklistView: View {
                     }
                 }
 
-                Section("3. macOS Keyboard tip") {
-                    HStack {
-                        Text("Set Press 🌐 key to → Do Nothing so fn doesn't open Emoji.")
-                            .font(JotUI.TypeScale.label())
-                            .foregroundStyle(JotUI.Colors.onSurfaceVariant)
-                        Spacer()
-                        Button("Keyboard…") {
-                            if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
-                                NSWorkspace.shared.open(url)
+                Section("3. Startup & keyboard") {
+                    Toggle("Start Jot at login", isOn: $launchAtLogin)
+                    if hotkeyKey == .fn, globeAction.conflictsWithFnHotkey {
+                        HStack {
+                            Text("Set Press 🌐 key to → Do Nothing so fn doesn't open Emoji.")
+                                .font(JotUI.TypeScale.label())
+                                .foregroundStyle(JotUI.Colors.onSurfaceVariant)
+                            Spacer()
+                            Button("Keyboard…") {
+                                NSWorkspace.shared.open(FnUsageAdvisor.keyboardSettingsURL)
                             }
                         }
+                    }
+                    if hotkeyKey == .fn, karabinerPresent {
+                        Text("Karabiner-Elements is installed and can intercept fn — rebind the dictation key in Settings → General if fn doesn't fire.")
+                            .font(JotUI.TypeScale.labelSmall())
+                            .foregroundStyle(JotUI.Colors.error)
                     }
                 }
             }
@@ -143,10 +174,9 @@ private struct SetupChecklistView: View {
 
             HStack {
                 Spacer()
-                Button(micGranted && axGranted ? "Done" : "Continue later") {
-                    onFinished()
-                }
-                .keyboardShortcut(.defaultAction)
+                Button(primaryButtonTitle) { finishSetup() }
+                    .disabled(validating)
+                    .keyboardShortcut(.defaultAction)
             }
         }
         .padding(JotUI.Spacing.l)
@@ -162,8 +192,12 @@ private struct SetupChecklistView: View {
         micGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         axGranted = AXIsProcessTrusted()
         keyStored = KeychainStore.loadAPIKey() != nil
+        hotkeyKey = SettingsStore().hotkeyKey
+        globeAction = FnUsageAdvisor.currentGlobeKeyAction()
+        karabinerPresent = FnUsageAdvisor.karabinerIsPresent()
         if axGranted, !wasAx {
             NotificationCenter.default.post(name: .gtSettingDidChange, object: "accessibility")
+            onAccessibilityGranted()
         }
     }
 
@@ -190,21 +224,48 @@ private struct SetupChecklistView: View {
         }
     }
 
-    private func saveKey() {
-        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+    private func finishSetup() {
+        if !trimmedKey.isEmpty {
+            saveKey(finishOnSuccess: true)
+            return
+        }
+        applyLaunchAtLogin()
+        onFinished()
+    }
+
+    private func applyLaunchAtLogin() {
+        let enabled = SMAppService.mainApp.status == .enabled
+        do {
+            if launchAtLogin, !enabled {
+                try SMAppService.mainApp.register()
+            } else if !launchAtLogin, enabled {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            // Dev/translocated builds throw routinely — never block finishing setup.
+            Log.ui.error("onboarding launch-at-login failed: \(error)")
+        }
+    }
+
+    private func saveKey(finishOnSuccess: Bool) {
+        let candidate = trimmedKey
+        guard !candidate.isEmpty else { return }
         validating = true
         keyNote = nil
         Task {
-            let client = GeminiClient(apiKey: { trimmed })
+            let client = GeminiClient(apiKey: { candidate })
             let check = await client.validateKey(endpoint: SettingsStore().geminiConfig.endpoint)
             validating = false
             switch check {
             case .valid, .unreachable:
-                if KeychainStore.saveAPIKey(trimmed) {
+                if KeychainStore.saveAPIKey(candidate) {
                     apiKey = ""
                     keyStored = true
                     keyNote = check == .valid ? "Key verified and saved." : "Saved offline — will verify on first dictation."
+                    if finishOnSuccess {
+                        applyLaunchAtLogin()
+                        onFinished()
+                    }
                 } else {
                     keyNote = "Couldn't save key to Keychain."
                 }

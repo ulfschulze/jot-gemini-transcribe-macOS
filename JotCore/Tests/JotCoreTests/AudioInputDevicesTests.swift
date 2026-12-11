@@ -52,7 +52,11 @@ final class AudioInputDevicesTests: XCTestCase {
         ))
     }
 
-    func testListHidesPreparedAVAudioEnginePrivateAggregate() {
+    func testListHidesPreparedAVAudioEnginePrivateAggregate() throws {
+        try XCTSkipIf(
+            AudioInputDevices.currentDefaultID() == nil,
+            "No CoreAudio input device available on this host"
+        )
         let engine = AVAudioEngine()
         _ = engine.inputNode.outputFormat(forBus: 0)
         engine.prepare()

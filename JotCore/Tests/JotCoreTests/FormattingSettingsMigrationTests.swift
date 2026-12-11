@@ -160,4 +160,21 @@ final class SanitizedVocabularyTests: XCTestCase {
         XCTAssertTrue(vocabulary.contains("Kubernetes"))
         XCTAssertFalse(vocabulary.contains("cooper netties"))
     }
+
+    func testTranscriptionVocabularyScalesPast100WhilePromptLimitStaysCapped() {
+        var entries = (0..<150).map { DictionaryEntry(term: "term-\($0)") }
+        entries[0].starred = true
+        store.save(entries)
+
+        let transcriptionVocab = store.sanitizedVocabulary()
+        XCTAssertEqual(transcriptionVocab.count, 150)
+        XCTAssertEqual(transcriptionVocab.first, "term-0")
+
+        let promptVocab = store.sanitizedVocabulary(
+            maxTerms: DictionaryStore.promptVocabularyLimit,
+            maxBytes: DictionaryStore.promptVocabularyMaxBytes
+        )
+        XCTAssertEqual(promptVocab.count, 100)
+        XCTAssertEqual(promptVocab.first, "term-0")
+    }
 }

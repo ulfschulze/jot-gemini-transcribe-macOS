@@ -161,4 +161,42 @@ final class DictionaryImportTests: XCTestCase {
         XCTAssertEqual(spellings.first?.right, oldest.term,
                        "starred entries must lead the prompt's spelling hints")
     }
+
+    func testCSVExportImportRoundTripsStarsAndAcceptsLegacyColumns() {
+        _ = store.add(term: "Kubernetes", misspelling: "cooper netties", starred: true)
+        _ = store.add(term: "Jot", misspelling: nil, starred: false)
+
+        let exported = store.exportCSV()
+        XCTAssertTrue(exported.hasPrefix("term,misspelling,starred\n"))
+
+        UserDefaults.standard.removeObject(forKey: "dictionaryEntries")
+        XCTAssertEqual(store.importCSV(exported), 2)
+
+        let restored = Dictionary(uniqueKeysWithValues: store.entries().map { ($0.term, $0) })
+        XCTAssertEqual(restored["Kubernetes"]?.misspelling, "cooper netties")
+        XCTAssertEqual(restored["Kubernetes"]?.starred, true)
+        XCTAssertNil(restored["Jot"]?.misspelling)
+        XCTAssertEqual(restored["Jot"]?.starred, false)
+
+        UserDefaults.standard.removeObject(forKey: "dictionaryEntries")
+        let mixedCSV = """
+        term,misspelling,starred
+        Alpha,alfa,1
+        Beta,,YES
+        Gamma,,*
+        Delta,,false
+        Epsilon,ep
+        Zeta
+        """
+        XCTAssertEqual(store.importCSV(mixedCSV), 6)
+        let imported = Dictionary(uniqueKeysWithValues: store.entries().map { ($0.term, $0) })
+        XCTAssertEqual(imported["Alpha"]?.starred, true)
+        XCTAssertEqual(imported["Beta"]?.starred, true)
+        XCTAssertEqual(imported["Gamma"]?.starred, true)
+        XCTAssertEqual(imported["Delta"]?.starred, false)
+        XCTAssertEqual(imported["Epsilon"]?.starred, false)
+        XCTAssertEqual(imported["Epsilon"]?.misspelling, "ep")
+        XCTAssertEqual(imported["Zeta"]?.starred, false)
+        XCTAssertNil(imported["Zeta"]?.misspelling)
+    }
 }

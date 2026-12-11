@@ -36,6 +36,11 @@ public struct DictionaryEntry: Codable, Equatable, Identifiable, Sendable {
 }
 
 public struct DictionaryStore: Sendable {
+    public static let transcriptionVocabularyLimit = 1_000
+    public static let transcriptionVocabularyMaxBytes = 32_768
+    public static let promptVocabularyLimit = 100
+    public static let promptVocabularyMaxBytes = 2_048
+
     private static let key = "dictionaryEntries"
     private static let defaults = UserDefaults.standard
 
@@ -56,12 +61,16 @@ public struct DictionaryStore: Sendable {
     }
 
     @discardableResult
-    public func add(term: String, misspelling: String? = nil) -> Bool {
+    public func add(term: String, misspelling: String? = nil, starred: Bool = false) -> Bool {
         let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (1...60).contains(trimmed.count) else { return false }
         var current = entries()
         guard !current.contains(where: { $0.term.lowercased() == trimmed.lowercased() }) else { return false }
-        current.append(DictionaryEntry(term: trimmed, misspelling: misspelling?.trimmingCharacters(in: .whitespacesAndNewlines)))
+        current.append(DictionaryEntry(
+            term: trimmed,
+            misspelling: misspelling?.trimmingCharacters(in: .whitespacesAndNewlines),
+            starred: starred
+        ))
         save(current)
         return true
     }
@@ -80,13 +89,13 @@ public struct DictionaryStore: Sendable {
 
     // MARK: - Pipeline inputs
 
-    /// Vocabulary for the cleanup prompt: starred first, then newest. Cap 100.
-    public func vocabulary() -> [String] {
+    /// Prioritized vocabulary terms: starred first, then newest.
+    public func vocabulary(limit: Int = transcriptionVocabularyLimit) -> [String] {
         let sorted = entries().sorted {
             if $0.starred != $1.starred { return $0.starred }
             return $0.createdAt > $1.createdAt
         }
-        return sorted.prefix(100).map(\.term)
+        return sorted.prefix(max(0, limit)).map(\.term)
     }
 
     /// Vocabulary as it goes over the wire — the SHARED sanitizer for both the
@@ -99,10 +108,13 @@ public struct DictionaryStore: Sendable {
     /// the per-term caps allow. Only CORRECT terms — never misspellings; biasing
     /// a recogniser toward "cooper netties" is actively harmful, and spellings()
     /// sits close enough to be wired up by accident.
-    public func sanitizedVocabulary(maxBytes: Int = 2_048) -> [String] {
+    public func sanitizedVocabulary(
+        maxTerms: Int = transcriptionVocabularyLimit,
+        maxBytes: Int = transcriptionVocabularyMaxBytes
+    ) -> [String] {
         var used = 0
         var out: [String] = []
-        for term in vocabulary() {
+        for term in vocabulary(limit: maxTerms) {
             let clean = String(
                 term.replacingOccurrences(of: "\n", with: " ")
                     .replacingOccurrences(of: "\r", with: " ")
@@ -143,11 +155,11 @@ public struct DictionaryStore: Sendable {
     // MARK: - CSV (data portability)
 
     public func exportCSV() -> String {
-        var lines = ["term,misspelling"]
+        var lines = ["term,misspelling,starred"]
         for entry in entries() {
             let term = entry.term.replacingOccurrences(of: "\"", with: "\"\"")
             let misspelling = (entry.misspelling ?? "").replacingOccurrences(of: "\"", with: "\"\"")
-            lines.append("\"\(term)\",\"\(misspelling)\"")
+            lines.append("\"\(term)\",\"\(misspelling)\",\(entry.starred ? "true" : "false")")
         }
         return lines.joined(separator: "\n")
     }
@@ -197,7 +209,8 @@ public struct DictionaryStore: Sendable {
             let term = rawTerm.trimmingCharacters(in: .whitespacesAndNewlines)
             guard (1...60).contains(term.count), !seen.contains(term.lowercased()) else { continue }
             let misspelling = columns.count > 1 && !columns[1].isEmpty ? columns[1] : nil
-            current.append(DictionaryEntry(term: term, misspelling: misspelling))
+            let starred = columns.count > 2 && Self.parseStarredFlag(columns[2])
+            current.append(DictionaryEntry(term: term, misspelling: misspelling, starred: starred))
             seen.insert(term.lowercased())
             imported += 1
         }
@@ -231,5 +244,14 @@ public struct DictionaryStore: Sendable {
         }
         columns.append(current)
         return columns.map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    private static func parseStarredFlag(_ raw: String) -> Bool {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "true", "1", "yes", "*":
+            return true
+        default:
+            return false
+        }
     }
 }

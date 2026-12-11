@@ -77,7 +77,7 @@ final class DictationController {
                 smart: settings.smartTranscriptionEnabled,
                 // The same terms the batch path biases with, so switching modes
                 // does not quietly change how someone's name gets spelled.
-                customVocabulary: dictionary.vocabulary()
+                customVocabulary: dictionary.sanitizedVocabulary()
             )
         )
         return LiveTranscriber(

@@ -198,7 +198,10 @@ public struct GeminiTranscriptionService: TranscriptionServicing {
         let prompt = PromptV1.cleanupPrompt(
             raw: raw,
             tone: tone,
-            vocabulary: dictionary.sanitizedVocabulary(),
+            vocabulary: dictionary.sanitizedVocabulary(
+                maxTerms: DictionaryStore.promptVocabularyLimit,
+                maxBytes: DictionaryStore.promptVocabularyMaxBytes
+            ),
             spellings: dictionary.spellings()
         )
         do {

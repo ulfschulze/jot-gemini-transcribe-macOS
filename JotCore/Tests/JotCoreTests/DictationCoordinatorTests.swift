@@ -29,6 +29,8 @@ final class DictationCoordinatorTests: XCTestCase {
         var result = AudioCaptureResult(framesWritten: 16_000, durationSeconds: 1.0)
         private(set) var started = false
         private(set) var stopCount = 0
+        private var stopGate: CheckedContinuation<Void, Never>?
+        var holdStop = false
 
         /// Held so tests can assert the coordinator wires (or deliberately does
         /// not wire) a live sink, and can feed synthetic PCM through it.
@@ -41,7 +43,16 @@ final class DictationCoordinatorTests: XCTestCase {
         }
         func stop() async -> AudioCaptureResult {
             stopCount += 1
+            if holdStop {
+                await withCheckedContinuation { stopGate = $0 }
+            }
             return result
+        }
+        func releaseStop() {
+            holdStop = false
+            let gate = stopGate
+            stopGate = nil
+            gate?.resume()
         }
     }
 
@@ -312,10 +323,112 @@ final class DictationCoordinatorTests: XCTestCase {
 
         c.handle(.begin)
         c.handle(.finalize)
+        await pump()
+        XCTAssertEqual(c.state, .transcribing)
         c.handle(.cancel)
 
         XCTAssertEqual(c.state, .cancelled)
         XCTAssertNotNil(discarded, "a 3s deliberate cancel still discards")
+    }
+
+    func testEscDuringFinalizingKeepsLongRecording() async {
+        let c = makeCoordinator()
+        capture.result = AudioCaptureResult(framesWritten: 16_000 * 60, durationSeconds: 60)
+        capture.holdStop = true
+        var discarded: UUID?
+        c.onSessionDiscard = { discarded = $0 }
+        var lastMeta: SessionMeta?
+        var keptFolder: URL?
+        c.onSessionUpdate = { meta, folder in
+            lastMeta = meta
+            keptFolder = folder
+        }
+
+        c.handle(.begin)
+        await pump()
+        capture.onLevel?(0.6) // enters trailing-speech wait during .finalizing
+        await pump()
+        c.handle(.finalize)
+        await pump()
+        XCTAssertEqual(c.state, .finalizing)
+
+        c.handle(.cancel)
+        XCTAssertEqual(c.state, .cancelled)
+        await pump()
+        XCTAssertEqual(capture.stopCount, 1, "cancel must exit trailing capture and still stop the engine")
+        capture.releaseStop()
+        await pump()
+
+        XCTAssertNil(discarded, "a 60s recording cancelled during .finalizing must stay recoverable")
+        XCTAssertEqual(lastMeta?.status, .cancelled)
+        XCTAssertEqual(lastMeta?.audioDurationSeconds, 60)
+        if let folder = keptFolder {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path))
+        } else {
+            XCTFail("expected cancelled meta update with session folder")
+        }
+    }
+
+    func testEscDuringFinalizingDiscardsShortRecording() async {
+        let c = makeCoordinator()
+        capture.result = AudioCaptureResult(framesWritten: 16_000 * 3, durationSeconds: 3)
+        capture.holdStop = true
+        var discarded: UUID?
+        c.onSessionDiscard = { discarded = $0 }
+
+        c.handle(.begin)
+        await pump()
+        c.handle(.finalize)
+        await pump()
+        XCTAssertEqual(c.state, .finalizing)
+
+        c.handle(.cancel)
+        XCTAssertEqual(c.state, .cancelled)
+        capture.releaseStop()
+        await pump()
+
+        XCTAssertNotNil(discarded, "a 3s recording cancelled during .finalizing still discards after stop")
+    }
+
+    func testNewSessionAfterEscDuringFinalizingIsNotClobbered() async {
+        let firstCapture = FakeCapture()
+        firstCapture.result = AudioCaptureResult(framesWritten: 16_000 * 60, durationSeconds: 60)
+        firstCapture.holdStop = true
+        let secondCapture = FakeCapture()
+        secondCapture.result = AudioCaptureResult(framesWritten: 16_000 * 2, durationSeconds: 2)
+        var queue = [firstCapture, secondCapture]
+        let inserter = FakeInserter()
+        let c = DictationCoordinator(
+            audioFactory: { queue.removeFirst() },
+            transcription: FakeTranscription(),
+            insertion: inserter,
+            noiseHandlingEnabled: { false },
+            secureInputActive: { false }
+        )
+        lastCoordinator = c
+
+        c.handle(.begin)
+        await pump()
+        c.handle(.finalize)
+        await pump()
+        XCTAssertEqual(c.state, .finalizing)
+
+        c.handle(.cancel)
+        XCTAssertEqual(c.state, .cancelled)
+
+        // Start a brand-new session before the cancelled session's stop() returns.
+        c.handle(.begin)
+        await pump()
+        XCTAssertEqual(c.state, .recording(locked: false))
+
+        firstCapture.releaseStop()
+        await pump()
+        XCTAssertEqual(c.state, .recording(locked: false), "stale teardown must not affect the new session")
+
+        c.handle(.finalize)
+        await settle()
+        XCTAssertEqual(c.state, .done(.inserted))
+        XCTAssertEqual(inserter.insertedText, "clean")
     }
 
     // Production pass 2 P0: a second finalize while in flight must be a pure

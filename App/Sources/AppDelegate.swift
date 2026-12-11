@@ -23,7 +23,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Single instance, always: two copies means two event taps, two pills,
         // and a race over the History DB. The newer instance defers.
         let bundleID = Bundle.main.bundleIdentifier ?? "com.ulfschulze.jot"
-        let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+        // Also check upstream's bundle ID: both builds share ~/Library/Application Support/Jot
+        // and listen on the same hotkey, so running side by side races on the History DB.
+        let conflictingIDs = Set([bundleID, "com.ammaar.jot"])
+        let others = conflictingIDs
+            .flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0) }
             .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
         if !others.isEmpty {
             Log.session.warning("another Jot instance is already running — quitting this one")

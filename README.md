@@ -88,8 +88,8 @@ account.
 
 **Model:** Jot runs on Gemini's specialist transcription models,
 `gemini-transcribe-1` (batch) and `gemini-transcribe-live-1` (live streaming).
-Your key needs access to them; setup tells you up front if it does not, instead
-of failing on your first dictation.
+Setup checks batch model access up front instead of failing on your first
+dictation.
 
 ## How it works
 

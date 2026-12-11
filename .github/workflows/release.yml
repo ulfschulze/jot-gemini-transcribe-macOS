@@ -72,6 +72,8 @@ jobs:
             --key notary.p8 --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER"
 
       - name: Build release DMG
+        env:
+          JOT_TEAM_ID: ${{ secrets.JOT_TEAM_ID }}
         run: ./scripts/release.sh
 
       - name: Upload to GitHub Release

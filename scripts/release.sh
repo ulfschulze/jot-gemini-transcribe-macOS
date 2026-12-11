@@ -85,13 +85,19 @@ env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.bareRepository GIT_CONFIG_VALUE_0=a
 APP_PATH="$BUILD_DIR/export/$APP_NAME.app"
 [ -d "$APP_PATH" ] || { echo "export produced no app"; exit 1; }
 
-# --- Gate 1: it must really be Developer ID-signed, with no debug entitlement.
-AUTHORITY=$(codesign -dvv "$APP_PATH" 2>&1 | grep '^Authority=' | head -1)
-echo "▸ $AUTHORITY"
+# --- Gate 1: it must really be Developer ID-signed by TEAM_ID, with no debug entitlement.
+CODESIGN_INFO=$(codesign -dvv "$APP_PATH" 2>&1)
+AUTHORITY=$(printf '%s\n' "$CODESIGN_INFO" | grep '^Authority=' | head -1)
+SIGNED_TEAM=$(printf '%s\n' "$CODESIGN_INFO" | awk -F= '/^TeamIdentifier=/{print $2; exit}')
+echo "▸ $AUTHORITY (team: ${SIGNED_TEAM:-unknown})"
 case "$AUTHORITY" in
   *"Developer ID Application"*) ;;
   *) echo "error: not Developer ID-signed — Gatekeeper would block this." >&2; exit 1 ;;
 esac
+if [ "$SIGNED_TEAM" != "$TEAM_ID" ]; then
+  echo "error: signed by team '${SIGNED_TEAM:-unknown}', expected '$TEAM_ID'." >&2
+  exit 1
+fi
 if codesign -d --entitlements :- "$APP_PATH" 2>/dev/null | grep -q 'get-task-allow'; then
   echo "error: get-task-allow present — notarization will reject this build." >&2
   exit 1

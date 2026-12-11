@@ -10,8 +10,12 @@ before trusting it.
 ## Gates before anyone else gets a build
 
 1. **Model availability** — Jot ships on `gemini-transcribe-1` (batch) and
-   `gemini-transcribe-live-1` (live streaming). Before a release, dictate once
-   and confirm a transcript lands. Model overrides are available under
+   `gemini-transcribe-live-1` (live streaming). Before a release, enable Live
+   transcription, dictate once, and verify `modelID` is
+   `gemini-transcribe-live-1` in the recording's `meta.json` (a failed live
+   handshake silently falls back to batch). Also verify batch/fallback lands
+   with `gemini-transcribe-1/...` (e.g. with Live off or an invalid Live model
+   override). Model overrides are available under
    Settings → Advanced → Model overrides.
 
 
@@ -104,6 +108,7 @@ manually:
 
 | Secret | Contents |
 |---|---|
+| `JOT_TEAM_ID` | 10-character Apple Developer Team ID |
 | `SIGNING_CERT_P12` | base64 of the Developer ID .p12 (`base64 -i cert.p12`) |
 | `SIGNING_CERT_PASSWORD` | its password |
 | `NOTARY_API_KEY` | contents of the .p8 |
@@ -130,5 +135,5 @@ no DMG. Expect a hard failure, not a fork build.
 
 1. `./scripts/test.sh` green; magic checklist pass (docs/design/product-reliability.md §8).
 2. Bump `MARKETING_VERSION` (and `CURRENT_PROJECT_VERSION`) in project.yml.
-3. Tag + push, or run `scripts/release.sh` locally.
+3. Tag + push, or run `JOT_TEAM_ID=XXXXXXXXXX ./scripts/release.sh` locally.
 4. Smoke the DMG on a clean account: onboarding → key → permissions → first dictation.

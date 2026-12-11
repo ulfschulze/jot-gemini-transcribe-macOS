@@ -19,6 +19,7 @@ import Foundation
 enum JotLinks {
     static let author = URL(string: "https://x.com/ammaar")!
     static let repository = URL(string: "https://github.com/ulfschulze/jot-gemini-transcribe-macOS")!
-    static let issues = URL(string: "https://github.com/ulfschulze/jot-gemini-transcribe-macOS/issues")!
+    // GitHub disables Issues by default on forks; point to the repo until enabled.
+    static let issues = repository
     static let privacy = URL(string: "https://github.com/ulfschulze/jot-gemini-transcribe-macOS/blob/main/docs/PRIVACY.md")!
 }

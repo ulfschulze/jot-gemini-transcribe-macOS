@@ -28,6 +28,7 @@ final class SettingsLiveUpdateTests: XCTestCase {
                     "cleanupModelOverride"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
+        LiveStats().reset()
     }
 
     private func expectChange(forKey key: String, during action: () -> Void) {
@@ -85,6 +86,23 @@ final class SettingsLiveUpdateTests: XCTestCase {
         )
         let overrideSetup = try XCTUnwrap(overrideFrame["setup"] as? [String: Any])
         XCTAssertEqual(overrideSetup["model"] as? String, "models/custom-live")
+    }
+
+    func testChangingLiveModelOverrideClearsFailureStreak() {
+        let stats = LiveStats()
+        stats.reset()
+        for _ in 0..<LiveStats.failureLimit {
+            stats.recordFallback(.neverOpened)
+        }
+        XCTAssertTrue(stats.shouldStopTrying)
+
+        // Saving the same effective model leaves the suppression streak intact.
+        settings.setLiveModelOverride("gemini-transcribe-live-1")
+        XCTAssertTrue(stats.shouldStopTrying)
+
+        // Changing to a different live model gives streaming a fresh attempt.
+        settings.setLiveModelOverride("custom-live-2")
+        XCTAssertFalse(stats.shouldStopTrying)
     }
 
     func testManualReEnableClearsGateTrips() {

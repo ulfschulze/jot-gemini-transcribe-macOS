@@ -252,7 +252,11 @@ public struct SettingsStore: Sendable {
     }
 
     public func setLiveModelOverride(_ raw: String?) {
+        let previous = geminiConfig.liveModel
         Self.set(raw, forKey: "liveModelOverride")
+        if geminiConfig.liveModel != previous {
+            LiveStats().clearStreak()
+        }
     }
 
     public func setCleanupModelOverride(_ raw: String?) {

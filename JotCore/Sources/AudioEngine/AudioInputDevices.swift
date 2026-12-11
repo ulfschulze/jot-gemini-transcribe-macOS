@@ -36,11 +36,7 @@ public enum AudioInputDevices {
     }
 
     public static func list() -> [Device] {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
+        var address = globalAddress(kAudioHardwarePropertyDevices)
         var size: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size) == noErr else {
             return []
@@ -50,18 +46,33 @@ public enum AudioInputDevices {
             return []
         }
         return ids.compactMap { id in
-            guard hasInputStreams(id), let name = name(of: id) else { return nil }
+            guard hasInputStreams(id),
+                  !isHidden(id),
+                  !isPrivateAggregate(id),
+                  let name = name(of: id) else { return nil }
             return Device(id: id, name: name)
         }
     }
 
+    static func shouldIncludeInputDevice(
+        uid: String?,
+        isHidden: Bool,
+        transportType: UInt32?,
+        isPrivateAggregate: Bool
+    ) -> Bool {
+        if isHidden { return false }
+        if transportType == kAudioDeviceTransportTypeAggregate, isPrivateAggregate {
+            return false
+        }
+        if let uid, uid.hasPrefix("CADefaultDeviceAggregate-") {
+            return false
+        }
+        return true
+    }
+
     /// Signal, never poll: CoreAudio tells us when the default input moves.
     public static func startMonitoringDefaultChanges() {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
+        var address = globalAddress(kAudioHardwarePropertyDefaultInputDevice)
         AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject), &address, DispatchQueue.main
         ) { _, _ in
@@ -70,11 +81,7 @@ public enum AudioInputDevices {
     }
 
     public static func currentDefaultID() -> AudioDeviceID? {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
+        var address = globalAddress(kAudioHardwarePropertyDefaultInputDevice)
         var deviceID = AudioDeviceID(0)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID) == noErr,
@@ -91,11 +98,7 @@ public enum AudioInputDevices {
 
     @discardableResult
     public static func setDefault(id: AudioDeviceID) -> Bool {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
+        var address = globalAddress(kAudioHardwarePropertyDefaultInputDevice)
         var deviceID = id
         let status = AudioObjectSetPropertyData(
             AudioObjectID(kAudioObjectSystemObject), &address, 0, nil,
@@ -117,18 +120,59 @@ public enum AudioInputDevices {
         return AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr && size > 0
     }
 
-    private static func name(of id: AudioDeviceID) -> String? {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioObjectPropertyName,
+    private static func globalAddress(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
+            mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        var name: Unmanaged<CFString>?
-        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &name) == noErr,
-              let cfName = name?.takeRetainedValue() else {
-            return nil
+    }
+
+    private static func isHidden(_ id: AudioDeviceID) -> Bool {
+        uint32Property(id, selector: kAudioDevicePropertyIsHidden) == 1
+    }
+
+    private static func isPrivateAggregate(_ id: AudioDeviceID) -> Bool {
+        let uid = stringProperty(id, selector: kAudioDevicePropertyDeviceUID)
+        let transport = uint32Property(id, selector: kAudioDevicePropertyTransportType)
+        let privateFlag = transport == kAudioDeviceTransportTypeAggregate && isAggregatePrivate(id)
+        return !shouldIncludeInputDevice(
+            uid: uid,
+            isHidden: false,
+            transportType: transport,
+            isPrivateAggregate: privateFlag
+        )
+    }
+
+    private static func isAggregatePrivate(_ id: AudioDeviceID) -> Bool {
+        guard let cfDict: CFDictionary = cfProperty(id, selector: kAudioAggregateDevicePropertyComposition),
+              let dict = cfDict as? [String: Any] else {
+            return false
         }
-        return cfName as String
+        let flag = dict[kAudioAggregateDeviceIsPrivateKey]
+        return (flag as? Bool) == true || (flag as? NSNumber)?.intValue == 1
+    }
+
+    private static func uint32Property(_ id: AudioDeviceID, selector: AudioObjectPropertySelector) -> UInt32? {
+        var address = globalAddress(selector)
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr ? value : nil
+    }
+
+    private static func cfProperty<T: AnyObject>(_ id: AudioDeviceID, selector: AudioObjectPropertySelector) -> T? {
+        var address = globalAddress(selector)
+        var value: Unmanaged<T>?
+        var size = UInt32(MemoryLayout<Unmanaged<T>?>.size)
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr else { return nil }
+        return value?.takeRetainedValue()
+    }
+
+    private static func stringProperty(_ id: AudioDeviceID, selector: AudioObjectPropertySelector) -> String? {
+        (cfProperty(id, selector: selector) as CFString?) as String?
+    }
+
+    private static func name(of id: AudioDeviceID) -> String? {
+        stringProperty(id, selector: kAudioObjectPropertyName)
     }
 }

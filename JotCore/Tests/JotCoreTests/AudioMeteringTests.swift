@@ -77,6 +77,7 @@ final class AudioMeteringTests: XCTestCase {
 
     /// The exact case that used to blind the meter: an Int16 tap buffer.
     /// It must produce a real level, not a silent zero.
+    @MainActor
     func testInt16BufferIsMeasuredNotSkipped() {
         let ints = buffer(format: .pcmFormatInt16, interleaved: true) { buf in
             for index in 0..<Int(buf.frameLength) {

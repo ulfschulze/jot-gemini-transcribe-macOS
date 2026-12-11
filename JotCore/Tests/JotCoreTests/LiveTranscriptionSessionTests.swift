@@ -37,14 +37,11 @@ final class LiveTranscriptionSessionTests: XCTestCase {
         }
 
         func send(_ data: Data) async throws {
-            lock.lock()
-            let count = sent.count
-            let limit = sendErrorAfter
-            lock.unlock()
+            let (count, limit) = lock.withLock { (sent.count, sendErrorAfter) }
             if let limit, count >= limit {
                 throw URLError(.networkConnectionLost)
             }
-            lock.lock(); sent.append(data); lock.unlock()
+            lock.withLock { sent.append(data) }
         }
 
         func receive() async throws -> Data {
@@ -52,9 +49,7 @@ final class LiveTranscriptionSessionTests: XCTestCase {
                 try await Task.sleep(nanoseconds: 30_000_000_000)
                 throw URLError(.timedOut)
             }
-            lock.lock()
-            let next = inbox.isEmpty ? nil : inbox.removeFirst()
-            lock.unlock()
+            let next = lock.withLock { inbox.isEmpty ? nil : inbox.removeFirst() }
             if let next { return next }
             // Nothing left to say: park rather than spinning, like a real socket
             // waiting on a server that has gone quiet.
@@ -62,19 +57,20 @@ final class LiveTranscriptionSessionTests: XCTestCase {
             throw URLError(.timedOut)
         }
 
-        func close() { lock.lock(); closeCount += 1; lock.unlock() }
+        func close() { lock.withLock { closeCount += 1 } }
 
         /// What was actually put on the wire, in order, as decoded JSON keys.
         var sentKinds: [String] {
-            lock.lock(); defer { lock.unlock() }
-            return sent.compactMap { data in
-                guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
-                if root["setup"] != nil { return "setup" }
-                guard let realtime = root["realtimeInput"] as? [String: Any] else { return nil }
-                if realtime["activityStart"] != nil { return "activityStart" }
-                if realtime["activityEnd"] != nil { return "activityEnd" }
-                if realtime["audio"] != nil { return "audio" }
-                return nil
+            lock.withLock {
+                sent.compactMap { data in
+                    guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+                    if root["setup"] != nil { return "setup" }
+                    guard let realtime = root["realtimeInput"] as? [String: Any] else { return nil }
+                    if realtime["activityStart"] != nil { return "activityStart" }
+                    if realtime["activityEnd"] != nil { return "activityEnd" }
+                    if realtime["audio"] != nil { return "audio" }
+                    return nil
+                }
             }
         }
     }
@@ -107,30 +103,30 @@ final class LiveTranscriptionSessionTests: XCTestCase {
         XCTAssertEqual(outcome, .completed("Ship it on Friday."))
     }
 
-    func testSmartModeReplacesCumulativeFinals() async throws {
-        let transport = FakeTransport(script: [
+    func testFinalAccumulationMatchesTranscriptionMode() async throws {
+        let smartTransport = FakeTransport(script: [
             setupCompleteFrame(),
             finalFrame("Ship it"),
             finalFrame("Ship it on Friday."),
         ])
-        let session = LiveTranscriptionSession(transport: transport, setup: LiveSetup(smart: true))
-        try await session.start()
+        let smartSession = LiveTranscriptionSession(transport: smartTransport, setup: LiveSetup(smart: true))
+        try await smartSession.start()
         try await Task.sleep(nanoseconds: 120_000_000)
-        let outcome = await session.finish(deadline: 2.0)
-        XCTAssertEqual(outcome, .completed("Ship it on Friday."))
-    }
+        let smartOutcome = await smartSession.finish(deadline: 2.0)
+        XCTAssertEqual(smartOutcome, .completed("Ship it on Friday."),
+                       "SMART finals are cumulative and must replace earlier finals")
 
-    func testVerbatimModeAppendsIncrementalFinals() async throws {
-        let transport = FakeTransport(script: [
+        let verbatimTransport = FakeTransport(script: [
             setupCompleteFrame(),
             finalFrame("Ship it."),
             finalFrame("On Friday."),
         ])
-        let session = LiveTranscriptionSession(transport: transport, setup: LiveSetup(smart: false))
-        try await session.start()
+        let verbatimSession = LiveTranscriptionSession(transport: verbatimTransport, setup: LiveSetup(smart: false))
+        try await verbatimSession.start()
         try await Task.sleep(nanoseconds: 120_000_000)
-        let outcome = await session.finish(deadline: 2.0)
-        XCTAssertEqual(outcome, .completed("Ship it. On Friday."))
+        let verbatimOutcome = await verbatimSession.finish(deadline: 2.0)
+        XCTAssertEqual(verbatimOutcome, .completed("Ship it. On Friday."),
+                       "VERBATIM finals are incremental segments and must append")
     }
 
     /// The ordering guarantee that stops the user's last words being cut off:

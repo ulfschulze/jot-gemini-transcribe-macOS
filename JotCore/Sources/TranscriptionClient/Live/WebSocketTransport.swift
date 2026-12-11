@@ -50,18 +50,18 @@ public final class WebSocketTransport: LiveTransport, @unchecked Sendable {
         var request = URLRequest(url: URL(string: Self.endpoint)!)
         request.setValue(apiKey(), forHTTPHeaderField: "x-goog-api-key")
         let task = session.webSocketTask(with: request)
-        lock.lock(); self.task = task; lock.unlock()
+        lock.withLock { self.task = task }
         task.resume()
     }
 
     public func send(_ data: Data) async throws {
-        lock.lock(); let task = self.task; lock.unlock()
+        let task = lock.withLock { self.task }
         guard let task else { throw LiveError.setupTimedOut }
         try await task.send(.data(data))
     }
 
     public func receive() async throws -> Data {
-        lock.lock(); let task = self.task; lock.unlock()
+        let task = lock.withLock { self.task }
         guard let task else { throw LiveError.setupTimedOut }
         switch try await task.receive() {
         case .data(let data):
@@ -74,7 +74,11 @@ public final class WebSocketTransport: LiveTransport, @unchecked Sendable {
     }
 
     public func close() {
-        lock.lock(); let task = self.task; self.task = nil; lock.unlock()
+        let task = lock.withLock {
+            let current = self.task
+            self.task = nil
+            return current
+        }
         task?.cancel(with: .goingAway, reason: nil)
     }
 }

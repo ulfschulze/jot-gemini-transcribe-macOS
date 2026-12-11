@@ -26,7 +26,7 @@ public enum NetworkReachability {
             satisfied = path.status == .satisfied
             semaphore.signal()
         }
-        monitor.start(queue: DispatchQueue(label: "com.ammaar.jot.reachability"))
+        monitor.start(queue: DispatchQueue(label: "com.ulfschulze.jot.reachability"))
         _ = semaphore.wait(timeout: .now() + timeout)
         monitor.cancel()
         return satisfied

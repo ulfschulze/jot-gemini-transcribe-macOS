@@ -21,7 +21,7 @@ import Security
 /// lack it (errSecMissingEntitlement, -34018). Never UserDefaults/JSON
 /// (Superwhisper's documented failure).
 public enum KeychainStore {
-    private static let service = "com.ammaar.jot"
+    private static let service = "com.ulfschulze.jot"
     private static let account = "gemini-api-key"
 
     private static func baseQuery(dataProtection: Bool) -> [String: Any] {

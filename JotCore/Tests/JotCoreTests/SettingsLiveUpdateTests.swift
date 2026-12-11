@@ -24,7 +24,8 @@ final class SettingsLiveUpdateTests: XCTestCase {
     override func tearDown() {
         for key in ["showIdleIndicator", "soundsEnabled", "doubleTapLock", "gateTrips",
                     "experimentalNoiseHandling", "smartTranscription", "smartCleanupPass",
-                    "legacyTranscribeEndpoint"] {
+                    "legacyTranscribeEndpoint", "transcribeModelOverride", "liveModelOverride",
+                    "cleanupModelOverride"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
     }
@@ -53,6 +54,37 @@ final class SettingsLiveUpdateTests: XCTestCase {
         expectChange(forKey: "hotkeyKey") { settings.setHotkeyKey(.fn) }
         expectChange(forKey: "audioRetentionDays") { settings.setAudioRetentionDays(7) }
         expectChange(forKey: "experimentalNoiseHandling") { settings.setExperimentalNoiseHandling(true) }
+        expectChange(forKey: "liveModelOverride") { settings.setLiveModelOverride("gemini-transcribe-live-1") }
+    }
+
+    func testGeminiConfigDefaultsAndOverrides() throws {
+        let defaults = settings.geminiConfig
+        XCTAssertEqual(defaults.transcribeModel, "gemini-transcribe-1")
+        XCTAssertEqual(defaults.liveModel, "gemini-transcribe-live-1")
+        XCTAssertEqual(defaults.cleanupModel, "gemini-3.5-flash-lite")
+
+        settings.setTranscribeModelOverride("  custom-batch  ")
+        settings.setLiveModelOverride("  custom-live  ")
+        settings.setCleanupModelOverride("  custom-cleanup  ")
+        let overridden = settings.geminiConfig
+        XCTAssertEqual(overridden.transcribeModel, "custom-batch")
+        XCTAssertEqual(overridden.liveModel, "custom-live")
+        XCTAssertEqual(overridden.cleanupModel, "custom-cleanup")
+
+        settings.setLiveModelOverride("   ")
+        XCTAssertEqual(settings.geminiConfig.liveModel, "gemini-transcribe-live-1")
+
+        let defaultFrame = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: LiveProtocol.setupFrame(LiveSetup())) as? [String: Any]
+        )
+        let defaultSetup = try XCTUnwrap(defaultFrame["setup"] as? [String: Any])
+        XCTAssertEqual(defaultSetup["model"] as? String, "models/gemini-transcribe-live-1")
+
+        let overrideFrame = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: LiveProtocol.setupFrame(LiveSetup(model: "custom-live"))) as? [String: Any]
+        )
+        let overrideSetup = try XCTUnwrap(overrideFrame["setup"] as? [String: Any])
+        XCTAssertEqual(overrideSetup["model"] as? String, "models/custom-live")
     }
 
     func testManualReEnableClearsGateTrips() {

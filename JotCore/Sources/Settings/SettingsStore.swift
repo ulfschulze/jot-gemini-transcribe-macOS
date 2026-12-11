@@ -21,12 +21,12 @@ public extension Notification.Name {
     /// this so toggles take effect the moment they're flipped — never "on the
     /// next unrelated transition". (gateTrips bookkeeping is exempt: nothing
     /// renders it.)
-    static let gtSettingDidChange = Notification.Name("com.ammaar.jot.setting-changed")
+    static let gtSettingDidChange = Notification.Name("com.ulfschulze.jot.setting-changed")
 
     /// Posted when the gate auto-disables the opt-in tone pass (3 trips in 24h)
     /// so the app can tell the user instead of silently dropping it. Native smart
     /// transcription is unaffected — the user loses an extra, not their words.
-    static let gtSmartFormattingAutoDegraded = Notification.Name("com.ammaar.jot.auto-degraded")
+    static let gtSmartFormattingAutoDegraded = Notification.Name("com.ulfschulze.jot.auto-degraded")
 }
 
 /// UserDefaults-backed settings (M3 minimal; the Settings UI lands at M7).
@@ -65,13 +65,21 @@ public struct SettingsStore: Sendable {
 
     public var geminiConfig: GeminiConfig {
         var config = GeminiConfig()
+        let trimmed: (String) -> String? = { key in
+            guard let raw = Self.defaults.string(forKey: key)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else { return nil }
+            return raw
+        }
         if let url = Self.usableEndpointURL(Self.defaults.string(forKey: "endpointOverride")) {
             config.endpoint = url
         }
-        if let model = Self.defaults.string(forKey: "transcribeModelOverride"), !model.isEmpty {
+        if let model = trimmed("transcribeModelOverride") {
             config.transcribeModel = model
         }
-        if let model = Self.defaults.string(forKey: "cleanupModelOverride"), !model.isEmpty {
+        if let model = trimmed("liveModelOverride") {
+            config.liveModel = model
+        }
+        if let model = trimmed("cleanupModelOverride") {
             config.cleanupModel = model
         }
         return config
@@ -232,6 +240,7 @@ public struct SettingsStore: Sendable {
     // defaults keys (a rename would silently desync display from effect).
     public var endpointOverride: String? { Self.defaults.string(forKey: "endpointOverride") }
     public var transcribeModelOverride: String? { Self.defaults.string(forKey: "transcribeModelOverride") }
+    public var liveModelOverride: String? { Self.defaults.string(forKey: "liveModelOverride") }
     public var cleanupModelOverride: String? { Self.defaults.string(forKey: "cleanupModelOverride") }
 
     public func setEndpointOverride(_ raw: String?) {
@@ -240,6 +249,10 @@ public struct SettingsStore: Sendable {
 
     public func setTranscribeModelOverride(_ raw: String?) {
         Self.set(raw, forKey: "transcribeModelOverride")
+    }
+
+    public func setLiveModelOverride(_ raw: String?) {
+        Self.set(raw, forKey: "liveModelOverride")
     }
 
     public func setCleanupModelOverride(_ raw: String?) {

@@ -39,7 +39,7 @@ public struct LiveSetup: Equatable, Sendable {
     public var smart: Bool
     public var customVocabulary: [String]
 
-    public init(model: String = "gemini-3.5-transcribe-live",
+    public init(model: String = GeminiConfig().liveModel,
                 smart: Bool = true,
                 customVocabulary: [String] = []) {
         self.model = model

@@ -1,7 +1,7 @@
 # Releasing Jot
 
-Current posture: **public, in the google-gemini org.** Releases are cut by hand
-from a local machine —
+Current posture: **public fork (`ulfschulze/jot-gemini-transcribe-macOS`).**
+Releases are cut by hand from a local machine —
 `scripts/release.sh` is the only path a release has ever gone through and the
 only one known to work. `.github/workflows/release.yml` is
 manual-dispatch only and has never produced a release — see "CI releases" below
@@ -9,12 +9,10 @@ before trusting it.
 
 ## Gates before anyone else gets a build
 
-1. **Model availability** — Jot ships on `gemini-3.5-transcribe`. This is the
-   product's model, not a default to tune: there is no automatic substitution
-   anywhere in the pipeline. Before a release, dictate once and confirm a
-   transcript lands. Preview model names get retired without warning (the
-   `-preview` suffixed name died mid-session on 2026-08-18), so if this one ever
-   404s, pick its successor deliberately and update `GeminiConfig`.
+1. **Model availability** — Jot ships on `gemini-transcribe-1` (batch) and
+   `gemini-transcribe-live-1` (live streaming). Before a release, dictate once
+   and confirm a transcript lands. Model overrides are available under
+   Settings → Advanced → Model overrides.
 
 
 2. **Brand/OSS review** (public release only) — the Jot name, the
@@ -39,28 +37,21 @@ To get a certificate with a local private key (once, ~2 minutes):
    → + → Developer ID Application**, upload the CSR, download the `.cer`.
 3. **Double-click the `.cer`** to install it.
 4. Confirm: `security find-identity -v -p codesigning` now lists
-   *Developer ID Application: Ammaar Reshi (7S264298H8)*.
+   *Developer ID Application: Your Name (<TEAM_ID>)*.
 
-`scripts/release.sh` finds it automatically and signs the DMG; without it the
-script still builds and notarizes, but warns that the container is unsigned.
+`scripts/release.sh` finds the identity matching `JOT_TEAM_ID` automatically and
+signs the DMG; without it the script still builds and notarizes, but warns that
+the container is unsigned.
 
 ## One-time setup (personal Apple Developer Program account)
 
-**Status on this Mac:** the personal team `7S264298H8` (Ammaar Reshi) is already
-known to Xcode, but Apple refuses to issue it certificates until the updated
-Program License Agreement is accepted:
-
-> PLA Update available: You currently don't have access to this membership
-> resource. To resolve this issue, agree to the latest Program License Agreement
-> in your developer account.
-
-So step 0 is: sign in at [developer.apple.com/account](https://developer.apple.com/account)
-and accept the agreement. Nothing below can be issued until that is done.
-
+Sign into your Apple Developer account in Xcode (Settings → Accounts) and accept
+any pending Program License Agreement at
+[developer.apple.com/account](https://developer.apple.com/account).
 
 1. In [developer.apple.com](https://developer.apple.com/account) → Certificates:
-   create a **Developer ID Application** certificate. Export from Keychain Access
-   as `.p12` with a password.
+   create a **Developer ID Application** certificate (from a local CSR if you
+   also want signed DMGs or CI).
 2. In [App Store Connect](https://appstoreconnect.apple.com) → Users and Access →
    Integrations: create an **API key** (Developer role). Note key ID + issuer ID,
    download the `.p8` once.
@@ -69,29 +60,25 @@ and accept the agreement. Nothing below can be issued until that is done.
    xcrun notarytool store-credentials jot-notary \
      --key AuthKey_XXXX.p8 --key-id KEYID --issuer ISSUER-UUID
    ```
-4. Already done in `project.yml`: `DEVELOPMENT_TEAM` is the personal team and
-   `PRODUCT_BUNDLE_IDENTIFIER` is `com.ammaar.jot`. ⚠️ Do not change either after
-   shipping — TCC keys permissions to team + bundle id, so a change silently
-   revokes accessibility and microphone access for every existing user, who then
-   has to re-grant both.
+4. `project.yml` sets `PRODUCT_BUNDLE_IDENTIFIER` to `com.ulfschulze.jot` and
+   leaves `DEVELOPMENT_TEAM` unset so no personal Team ID is committed to Git.
+   Pass `JOT_TEAM_ID` when running `scripts/release.sh`. ⚠️ Keep both bundle ID
+   and Team ID constant after shipping — TCC keys permissions to team + bundle
+   ID, so changing either revokes Accessibility and Microphone grants.
 
 ## Local release build
 
 ```bash
-./scripts/release.sh
+JOT_TEAM_ID=XXXXXXXXXX ./scripts/release.sh
 ```
 
 Produces `build/release/Jot-<version>.dmg`, notarized + stapled when the
 `jot-notary` profile exists. Verify with `spctl -a -t exec -vv` on the app.
 
-No identity variable: signing is cloud-managed through the Apple account Xcode is
-signed into, so `release.sh` archives and exports rather than calling `codesign`
-with a local identity. Override the team with `JOT_TEAM_ID` if you need to.
-
 For a build only you will ever run, skip notarization:
 
 ```bash
-JOT_ALLOW_UNNOTARIZED=1 ./scripts/release.sh
+JOT_TEAM_ID=XXXXXXXXXX JOT_ALLOW_UNNOTARIZED=1 ./scripts/release.sh
 ```
 
 It marks the output `-UNNOTARIZED-DO-NOT-SHARE` so it cannot be mistaken for a

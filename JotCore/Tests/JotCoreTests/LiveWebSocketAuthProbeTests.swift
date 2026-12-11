@@ -48,7 +48,7 @@ import XCTest
 ///   JOT_LIVE_PROBE=1 GEMINI_API_KEY=... ./scripts/test.sh --filter LiveWebSocketAuthProbe
 final class LiveWebSocketAuthProbeTests: XCTestCase {
 
-    private static let model = "gemini-3.5-transcribe-live"
+    private static let model = GeminiConfig().liveModel
     private static let host =
         "generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 

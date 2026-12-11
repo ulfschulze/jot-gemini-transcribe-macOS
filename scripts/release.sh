@@ -15,10 +15,10 @@
 
 # Builds a signed, notarized, stapled Jot.app and packages it as a DMG.
 #
-#   scripts/release.sh
+#   JOT_TEAM_ID=XXXXXXXXXX scripts/release.sh
 #
-# Signing is cloud-managed through the Apple account Xcode is signed into, so
-# there is no identity to pass; JOT_TEAM_ID overrides the team if needed.
+# Signing uses the Apple Developer account signed into Xcode for JOT_TEAM_ID,
+# so no personal Team ID is committed to the repository.
 #
 # Anything you hand to another person MUST be Developer ID-signed and notarized,
 # or Gatekeeper refuses to open it (macOS 15+ removed the right-click-Open
@@ -26,9 +26,16 @@
 # shippable and is not. See docs/RELEASING.md.
 #
 # For a local-only build (yours, this machine, never shared):
-#   JOT_ALLOW_UNNOTARIZED=1 scripts/release.sh
+#   JOT_TEAM_ID=XXXXXXXXXX JOT_ALLOW_UNNOTARIZED=1 scripts/release.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+TEAM_ID="${JOT_TEAM_ID:-}"
+if [[ ! "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
+  echo "error: JOT_TEAM_ID must be set to your 10-character Apple Developer Team ID." >&2
+  echo "       Example: JOT_TEAM_ID=XXXXXXXXXX scripts/release.sh" >&2
+  exit 1
+fi
 
 VERSION=$(grep -m1 'MARKETING_VERSION' project.yml | awk '{print $2}' | tr -d '"')
 BUILD_DIR="build/release"
@@ -51,6 +58,7 @@ env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.bareRepository GIT_CONFIG_VALUE_0=a
     -configuration Release \
     -archivePath "$BUILD_DIR/Jot.xcarchive" \
     -destination 'platform=macOS' \
+    DEVELOPMENT_TEAM="$TEAM_ID" \
     ENABLE_HARDENED_RUNTIME=YES \
     -allowProvisioningUpdates \
     -quiet
@@ -62,7 +70,7 @@ cat > "$BUILD_DIR/ExportOptions.plist" <<PLIST
 <plist version="1.0">
 <dict>
   <key>method</key><string>developer-id</string>
-  <key>teamID</key><string>${JOT_TEAM_ID:-7S264298H8}</string>
+  <key>teamID</key><string>${TEAM_ID}</string>
   <key>signingStyle</key><string>automatic</string>
 </dict>
 </plist>
@@ -124,7 +132,7 @@ if [ -z "$SUFFIX" ]; then
   # matching identity) aborts the whole script — it silently skipped DMG
   # notarization once.
   DEVID=$(security find-identity -v -p codesigning 2>/dev/null \
-          | grep "Developer ID Application" | head -1 \
+          | grep "Developer ID Application" | grep -F "($TEAM_ID)" | head -1 \
           | sed -E 's/.*"(.*)"/\1/' || true)
   if [ -n "$DEVID" ]; then
     echo "▸ Signing the disk image as: $DEVID"

@@ -386,6 +386,6 @@ private struct CheckmarkShape: Shape {
 }
 
 extension Notification.Name {
-    static let pillStopTapped = Notification.Name("com.ammaar.jot.pill.stop")
-    static let pillDotTapped = Notification.Name("com.ammaar.jot.pill.dot")
+    static let pillStopTapped = Notification.Name("com.ulfschulze.jot.pill.stop")
+    static let pillDotTapped = Notification.Name("com.ulfschulze.jot.pill.dot")
 }

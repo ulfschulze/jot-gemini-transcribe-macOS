@@ -19,7 +19,7 @@ public extension Notification.Name {
     /// The system default input device changed (AirPods connected, headset
     /// unplugged, picker used). Anything holding device-specific state — a
     /// prewarmed capture graph, a menu checkmark — must refresh.
-    static let jotDefaultInputChanged = Notification.Name("com.ammaar.jot.default-input-changed")
+    static let jotDefaultInputChanged = Notification.Name("com.ulfschulze.jot.default-input-changed")
 }
 
 /// Enumerates input devices and gets/sets the SYSTEM default input.

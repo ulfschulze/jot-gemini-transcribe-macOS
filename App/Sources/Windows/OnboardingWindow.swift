@@ -68,8 +68,8 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
 }
 
 extension Notification.Name {
-    static let onboardingWindowClosed = Notification.Name("com.ammaar.jot.onboarding.closed")
-    static let onboardingJumpToScreen = Notification.Name("com.ammaar.jot.onboarding.jump")
+    static let onboardingWindowClosed = Notification.Name("com.ulfschulze.jot.onboarding.closed")
+    static let onboardingJumpToScreen = Notification.Name("com.ulfschulze.jot.onboarding.jump")
 }
 
 private struct OnboardingFlow: View {

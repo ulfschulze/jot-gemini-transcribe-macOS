@@ -4,7 +4,7 @@
 
 # Jot
 
-**[Gemini 3.5 Transcribe](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-transcribe) Demo. Hold a key. Speak. It types.**
+**[Gemini Transcribe 1](https://ai.google.dev/gemini-api/docs/models/gemini-transcribe-1) Demo. Hold a key. Speak. It types.**
 
 Smart dictation for macOS that puts polished text wherever your cursor is.
 
@@ -86,9 +86,10 @@ Setup takes about two minutes and the app walks you through it:
 typical dictation is a few seconds of audio. Jot itself is free and has no
 account.
 
-**Model:** Jot runs on Gemini's specialist transcription model,
-`gemini-3.5-transcribe`. Your key needs access to it; setup tells you up front if
-it does not, instead of failing on your first dictation.
+**Model:** Jot runs on Gemini's specialist transcription models,
+`gemini-transcribe-1` (batch) and `gemini-transcribe-live-1` (live streaming).
+Your key needs access to them; setup tells you up front if it does not, instead
+of failing on your first dictation.
 
 ## How it works
 
@@ -160,16 +161,17 @@ open "jot://settings/about"      # or /general /dictation /privacy /advanced
 open "jot://history"  "jot://dictionary"  "jot://onboarding/5"
 
 # watch it work
-log show --last 5m --info --predicate 'subsystem == "com.ammaar.jot"'
+log show --last 5m --info --predicate 'subsystem == "com.ulfschulze.jot"'
 ```
 
 Transcript text is logged as `private` and never appears in those logs.
 
 ### Releasing
 
-`./scripts/release.sh` archives, signs with Developer ID, notarizes, staples,
-and builds the installer DMG. It refuses to produce a shareable DMG that is not
-notarized. See [docs/RELEASING.md](docs/RELEASING.md) for the certificate setup.
+`JOT_TEAM_ID=XXXXXXXXXX ./scripts/release.sh` archives, signs with Developer ID,
+notarizes, staples, and builds the installer DMG. It refuses to produce a
+shareable DMG that is not notarized. See [docs/RELEASING.md](docs/RELEASING.md)
+for the certificate setup.
 
 ## License
 

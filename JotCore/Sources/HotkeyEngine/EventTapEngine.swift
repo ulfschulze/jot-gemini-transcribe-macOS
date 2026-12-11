@@ -54,7 +54,7 @@ public final class EventTapEngine {
     private var tapThread: Thread?
     private var tapPort: CFMachPort?
     private var runLoop: CFRunLoop?
-    private let timerQueue = DispatchQueue(label: "com.ammaar.jot.hotkey.timer")
+    private let timerQueue = DispatchQueue(label: "com.ulfschulze.jot.hotkey.timer")
     private var doubleTapTimer: DispatchSourceTimer?
     private var healthTimer: DispatchSourceTimer?
 
@@ -111,7 +111,7 @@ public final class EventTapEngine {
         let thread = Thread { [weak self] in
             self?.threadMain()
         }
-        thread.name = "com.ammaar.jot.eventtap"
+        thread.name = "com.ulfschulze.jot.eventtap"
         thread.qualityOfService = .userInteractive
         tapThread = thread
         thread.start()

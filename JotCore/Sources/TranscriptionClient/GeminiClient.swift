@@ -19,20 +19,18 @@ import Foundation
 public struct GeminiConfig: Sendable, Equatable {
     public var endpoint: URL
     public var transcribeModel: String
+    public var liveModel: String
     public var cleanupModel: String
 
     public init(
         endpoint: URL = URL(string: "https://generativelanguage.googleapis.com")!,
-        // PRODUCT DECISION, not a tunable default: Jot ships on
-        // gemini-3.5-transcribe. Do not swap it, and do not add automatic
-        // substitution — no other model is this product. (The name that 404'd
-        // on 2026-08-18 was the -preview suffix; the graduated name is this
-        // one.) A user can still pin something else in Settings → Advanced.
-        transcribeModel: String = "gemini-3.5-transcribe",
+        transcribeModel: String = "gemini-transcribe-1",
+        liveModel: String = "gemini-transcribe-live-1",
         cleanupModel: String = "gemini-3.5-flash-lite"
     ) {
         self.endpoint = endpoint
         self.transcribeModel = transcribeModel
+        self.liveModel = liveModel
         self.cleanupModel = cleanupModel
     }
 

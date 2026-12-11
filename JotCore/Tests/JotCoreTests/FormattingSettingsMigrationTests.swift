@@ -162,19 +162,40 @@ final class SanitizedVocabularyTests: XCTestCase {
     }
 
     func testTranscriptionVocabularyScalesPast100WhilePromptLimitStaysCapped() {
-        var entries = (0..<150).map { DictionaryEntry(term: "term-\($0)") }
+        var entries = (0..<1_050).map {
+            DictionaryEntry(term: String(format: "custom-term-%04d-vocab", $0))
+        }
         entries[0].starred = true
         store.save(entries)
 
         let transcriptionVocab = store.sanitizedVocabulary()
-        XCTAssertEqual(transcriptionVocab.count, 150)
-        XCTAssertEqual(transcriptionVocab.first, "term-0")
+        XCTAssertEqual(transcriptionVocab.count, DictionaryStore.transcriptionVocabularyLimit)
+        XCTAssertEqual(transcriptionVocab.first, "custom-term-0000-vocab")
+        let transcriptionBytes = transcriptionVocab.joined(separator: ", ").utf8.count
+        XCTAssertGreaterThan(transcriptionBytes, DictionaryStore.promptVocabularyMaxBytes,
+                             "transcription vocabulary must scale past the old 2,048-byte prompt cap")
+        XCTAssertLessThanOrEqual(transcriptionBytes, DictionaryStore.transcriptionVocabularyMaxBytes)
 
         let promptVocab = store.sanitizedVocabulary(
             maxTerms: DictionaryStore.promptVocabularyLimit,
             maxBytes: DictionaryStore.promptVocabularyMaxBytes
         )
-        XCTAssertEqual(promptVocab.count, 100)
-        XCTAssertEqual(promptVocab.first, "term-0")
+        XCTAssertLessThanOrEqual(promptVocab.count, DictionaryStore.promptVocabularyLimit)
+        XCTAssertEqual(promptVocab.first, "custom-term-0000-vocab")
+        XCTAssertLessThanOrEqual(promptVocab.joined(separator: ", ").utf8.count,
+                                 DictionaryStore.promptVocabularyMaxBytes,
+                                 "rendered PromptV1 vocabulary line must stay within 2,048 bytes")
+
+        // Oversized 50-byte terms hit the 32 KiB byte ceiling cleanly while keeping starred terms.
+        var longEntries = (0..<1_000).map {
+            DictionaryEntry(term: String(format: "long-vocabulary-entry-%04d-abcdefghijklmnopqrstuv", $0))
+        }
+        longEntries[0].starred = true
+        store.save(longEntries)
+        let trimmed = store.sanitizedVocabulary()
+        XCTAssertEqual(trimmed.first, longEntries[0].term)
+        XCTAssertLessThan(trimmed.count, 1_000)
+        XCTAssertLessThanOrEqual(trimmed.joined(separator: ", ").utf8.count,
+                                 DictionaryStore.transcriptionVocabularyMaxBytes)
     }
 }

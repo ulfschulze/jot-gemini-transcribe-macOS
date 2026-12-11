@@ -109,4 +109,20 @@ final class LiveStatsTests: XCTestCase {
         XCTAssertEqual(stats.count(of: .noFinal), 0)
         XCTAssertNil(stats.summary)
     }
+
+    func testConcurrentWritersDoNotLoseUpdates() async {
+        let suiteName = "live-stats-concurrent-\(UUID().uuidString)"
+        let sharedDefaults = UserDefaults(suiteName: suiteName)!
+        let writerA = LiveStats(defaults: sharedDefaults)
+        let writerB = LiveStats(defaults: sharedDefaults)
+
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<50 {
+                group.addTask { writerA.recordSuccess() }
+                group.addTask { writerB.recordSuccess() }
+            }
+        }
+        XCTAssertEqual(writerA.attempts, 100)
+        XCTAssertEqual(writerA.successes, 100)
+    }
 }

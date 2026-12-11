@@ -121,7 +121,8 @@ public struct DictionaryStore: Sendable {
                     .prefix(60)
             ).trimmingCharacters(in: .whitespaces)
             guard !clean.isEmpty else { continue }
-            let cost = clean.utf8.count + 1
+            // Match PromptV1's ", " delimiter so the rendered prompt stays within maxBytes.
+            let cost = clean.utf8.count + (out.isEmpty ? 0 : 2)
             guard used + cost <= maxBytes else { break } // truncate from the END: starred survive
             used += cost
             out.append(clean)

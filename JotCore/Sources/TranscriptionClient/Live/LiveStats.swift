@@ -48,30 +48,36 @@ public struct LiveStats: @unchecked Sendable {
     private static let successesKey = "liveSuccesses"
     private static let reasonPrefix = "liveFallback_"
     private static let consecutiveKey = "liveConsecutiveFailures"
+    // Serializes read-modify-write counter updates across instances sharing a suite.
+    private static let lock = NSLock()
 
     // UserDefaults is thread-safe per Apple docs but lacks a Sendable conformance.
     private let defaults: UserDefaults
     public init(defaults: UserDefaults = .standard) { self.defaults = defaults }
 
     public func recordSuccess() {
-        defaults.set(defaults.integer(forKey: Self.attemptsKey) + 1, forKey: Self.attemptsKey)
-        defaults.set(defaults.integer(forKey: Self.successesKey) + 1, forKey: Self.successesKey)
-        defaults.set(0, forKey: Self.consecutiveKey)
+        Self.lock.withLock {
+            defaults.set(defaults.integer(forKey: Self.attemptsKey) + 1, forKey: Self.attemptsKey)
+            defaults.set(defaults.integer(forKey: Self.successesKey) + 1, forKey: Self.successesKey)
+            defaults.set(0, forKey: Self.consecutiveKey)
+        }
     }
 
     public func recordFallback(_ reason: Fallback) {
-        defaults.set(defaults.integer(forKey: Self.attemptsKey) + 1, forKey: Self.attemptsKey)
-        let key = Self.reasonPrefix + reason.rawValue
-        defaults.set(defaults.integer(forKey: key) + 1, forKey: key)
-        defaults.set(defaults.integer(forKey: Self.consecutiveKey) + 1, forKey: Self.consecutiveKey)
+        Self.lock.withLock {
+            defaults.set(defaults.integer(forKey: Self.attemptsKey) + 1, forKey: Self.attemptsKey)
+            let key = Self.reasonPrefix + reason.rawValue
+            defaults.set(defaults.integer(forKey: key) + 1, forKey: key)
+            defaults.set(defaults.integer(forKey: Self.consecutiveKey) + 1, forKey: Self.consecutiveKey)
+        }
     }
 
-    public var attempts: Int { defaults.integer(forKey: Self.attemptsKey) }
-    public var successes: Int { defaults.integer(forKey: Self.successesKey) }
-    public var consecutiveFailures: Int { defaults.integer(forKey: Self.consecutiveKey) }
+    public var attempts: Int { Self.lock.withLock { defaults.integer(forKey: Self.attemptsKey) } }
+    public var successes: Int { Self.lock.withLock { defaults.integer(forKey: Self.successesKey) } }
+    public var consecutiveFailures: Int { Self.lock.withLock { defaults.integer(forKey: Self.consecutiveKey) } }
 
     public func count(of reason: Fallback) -> Int {
-        defaults.integer(forKey: Self.reasonPrefix + reason.rawValue)
+        Self.lock.withLock { defaults.integer(forKey: Self.reasonPrefix + reason.rawValue) }
     }
 
     /// Stop opening sockets after this many failures in a row.
@@ -88,15 +94,17 @@ public struct LiveStats: @unchecked Sendable {
     /// Clears the streak without clearing the history — used when the user turns
     /// live mode on again, which is an explicit "try once more".
     public func clearStreak() {
-        defaults.set(0, forKey: Self.consecutiveKey)
+        Self.lock.withLock { defaults.set(0, forKey: Self.consecutiveKey) }
     }
 
     public func reset() {
-        defaults.removeObject(forKey: Self.attemptsKey)
-        defaults.removeObject(forKey: Self.successesKey)
-        defaults.removeObject(forKey: Self.consecutiveKey)
-        for reason in Fallback.allCases {
-            defaults.removeObject(forKey: Self.reasonPrefix + reason.rawValue)
+        Self.lock.withLock {
+            defaults.removeObject(forKey: Self.attemptsKey)
+            defaults.removeObject(forKey: Self.successesKey)
+            defaults.removeObject(forKey: Self.consecutiveKey)
+            for reason in Fallback.allCases {
+                defaults.removeObject(forKey: Self.reasonPrefix + reason.rawValue)
+            }
         }
     }
 
@@ -106,17 +114,21 @@ public struct LiveStats: @unchecked Sendable {
     /// the time" is not actionable while "usually because the connection dropped"
     /// tells the user whether to blame their wifi or the feature.
     public var summary: String? {
-        guard attempts > 0 else { return nil }
-        let percent = Int((Double(successes) / Double(attempts) * 100).rounded())
-        var line = "Used live for \(successes) of the last \(attempts) dictations (\(percent)%)."
-        let worst = Fallback.allCases
-            .map { ($0, count(of: $0)) }
-            .filter { $0.1 > 0 }
-            .max { $0.1 < $1.1 }
-        if let worst, successes < attempts {
-            line += " Most fell back because \(Self.phrase(for: worst.0))."
+        Self.lock.withLock {
+            let total = defaults.integer(forKey: Self.attemptsKey)
+            guard total > 0 else { return nil }
+            let wins = defaults.integer(forKey: Self.successesKey)
+            let percent = Int((Double(wins) / Double(total) * 100).rounded())
+            var line = "Used live for \(wins) of the last \(total) dictations (\(percent)%)."
+            let worst = Fallback.allCases
+                .map { ($0, defaults.integer(forKey: Self.reasonPrefix + $0.rawValue)) }
+                .filter { $0.1 > 0 }
+                .max { $0.1 < $1.1 }
+            if let worst, wins < total {
+                line += " Most fell back because \(Self.phrase(for: worst.0))."
+            }
+            return line
         }
-        return line
     }
 
     static func phrase(for reason: Fallback) -> String {

@@ -425,10 +425,112 @@ final class DictationCoordinatorTests: XCTestCase {
         await pump()
         XCTAssertEqual(c.state, .recording(locked: false), "stale teardown must not affect the new session")
 
+        // Stale callbacks from the cancelled recorder must not stop or mutate session B.
+        firstCapture.onWriteFailure?()
+        firstCapture.onEngineDied?("old mic died")
+        await pump()
+        XCTAssertEqual(c.state, .recording(locked: false), "stale recorder callbacks must be ignored")
+        XCTAssertEqual(secondCapture.stopCount, 0)
+
         c.handle(.finalize)
         await settle()
         XCTAssertEqual(c.state, .done(.inserted))
         XCTAssertEqual(inserter.insertedText, "clean")
+    }
+
+    func testStaleLiveBeginFailureDoesNotDisableNextSessionLiveMode() async {
+        final class DelayedLive: LiveTranscribing, @unchecked Sendable {
+            let outcome: TranscriptionResult?
+            private var beginGate: CheckedContinuation<Void, Error>?
+            let holdBegin: Bool
+            private(set) var finishCalls = 0
+            init(outcome: TranscriptionResult?, holdBegin: Bool) {
+                self.outcome = outcome
+                self.holdBegin = holdBegin
+            }
+            func begin() async throws {
+                if holdBegin {
+                    try await withCheckedThrowingContinuation { beginGate = $0 }
+                }
+            }
+            func failBegin() {
+                let gate = beginGate
+                beginGate = nil
+                gate?.resume(throwing: LiveError.setupTimedOut)
+            }
+            nonisolated func enqueue(_ pcm: Data) {}
+            func finish(deadline: TimeInterval, framesWritten: Int64) async -> TranscriptionResult? {
+                finishCalls += 1
+                return outcome
+            }
+            func abort() async {}
+            var partials: AsyncStream<String> { AsyncStream { $0.finish() } }
+        }
+
+        let liveA = DelayedLive(outcome: nil, holdBegin: true)
+        let liveB = DelayedLive(
+            outcome: TranscriptionResult(rawTranscript: "live B", cleanedTranscript: "live B", modelID: "live"),
+            holdBegin: false
+        )
+        var lives = [liveA, liveB]
+        let captures = [FakeCapture(), FakeCapture()]
+        var captureQueue = captures
+        let inserter = FakeInserter()
+        let c = DictationCoordinator(
+            audioFactory: { captureQueue.removeFirst() },
+            transcription: FakeTranscription(),
+            insertion: inserter,
+            noiseHandlingEnabled: { false },
+            secureInputActive: { false },
+            makeLiveSession: { lives.removeFirst() }
+        )
+        lastCoordinator = c
+
+        c.handle(.begin)
+        await pump()
+        c.handle(.cancel)
+        await pump()
+
+        c.handle(.begin)
+        await pump()
+        XCTAssertEqual(c.state, .recording(locked: false))
+
+        liveA.failBegin()
+        await pump()
+
+        c.handle(.finalize)
+        await settle()
+        XCTAssertEqual(liveB.finishCalls, 1, "delayed failure from session A must not disable live on session B")
+        XCTAssertEqual(inserter.insertedText, "live B")
+    }
+
+    func testDeleteAllAfterEscSuppressesLateCancelHistoryUpsert() async {
+        let c = makeCoordinator()
+        capture.result = AudioCaptureResult(framesWritten: 16_000 * 60, durationSeconds: 60)
+        capture.holdStop = true
+        var updatesAfterDelete = 0
+        var deletedAll = false
+        c.onSessionUpdate = { _, _ in
+            if deletedAll { updatesAfterDelete += 1 }
+        }
+
+        c.handle(.begin)
+        await pump()
+        let folder = try! XCTUnwrap(c.activeSessionFolder)
+        c.handle(.finalize)
+        await pump()
+        c.handle(.cancel)
+
+        // Simulate Delete All History arriving while engine.stop() is still draining.
+        try? FileManager.default.removeItem(at: folder)
+        deletedAll = true
+        c.clearLastResult()
+
+        capture.releaseStop()
+        await pump()
+
+        XCTAssertEqual(updatesAfterDelete, 0, "Delete All must stay authoritative over pending cancel teardown")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
     }
 
     // Production pass 2 P0: a second finalize while in flight must be a pure

@@ -24,13 +24,21 @@ final class LiveTranscriptionSessionTests: XCTestCase {
     final class FakeTransport: LiveTransport, @unchecked Sendable {
         private let lock = NSLock()
         private var inbox: [Data]
+        private var afterActivityEnd: [Data]
+        private let afterActivityEndDelayNanos: UInt64
+        private var activityEndWaiter: CheckedContinuation<Void, Never>?
+        private var activityEndSeen = false
         private(set) var sent: [Data] = []
         var connectError: Error?
         var sendErrorAfter: Int?
         var receiveHangs = false
         private(set) var closeCount = 0
 
-        init(script: [Data]) { self.inbox = script }
+        init(script: [Data], afterActivityEnd: [Data] = [], afterActivityEndDelayNanos: UInt64 = 0) {
+            self.inbox = script
+            self.afterActivityEnd = afterActivityEnd
+            self.afterActivityEndDelayNanos = afterActivityEndDelayNanos
+        }
 
         func connect() async throws {
             if let connectError { throw connectError }
@@ -41,7 +49,16 @@ final class LiveTranscriptionSessionTests: XCTestCase {
             if let limit, count >= limit {
                 throw URLError(.networkConnectionLost)
             }
-            lock.withLock { sent.append(data) }
+            let isActivityEnd = Self.frameKind(data) == "activityEnd"
+            let waiter: CheckedContinuation<Void, Never>? = lock.withLock {
+                sent.append(data)
+                guard isActivityEnd else { return nil }
+                activityEndSeen = true
+                let w = activityEndWaiter
+                activityEndWaiter = nil
+                return w
+            }
+            waiter?.resume()
         }
 
         func receive() async throws -> Data {
@@ -49,29 +66,58 @@ final class LiveTranscriptionSessionTests: XCTestCase {
                 try await Task.sleep(nanoseconds: 30_000_000_000)
                 throw URLError(.timedOut)
             }
-            let next = lock.withLock { inbox.isEmpty ? nil : inbox.removeFirst() }
-            if let next { return next }
+            if let next = lock.withLock({ inbox.isEmpty ? nil : inbox.removeFirst() }) {
+                return next
+            }
+            if lock.withLock({ !afterActivityEnd.isEmpty }) {
+                await waitForActivityEnd()
+                if afterActivityEndDelayNanos > 0 {
+                    try await Task.sleep(nanoseconds: afterActivityEndDelayNanos)
+                }
+                if let next = lock.withLock({ afterActivityEnd.isEmpty ? nil : afterActivityEnd.removeFirst() }) {
+                    return next
+                }
+            }
             // Nothing left to say: park rather than spinning, like a real socket
             // waiting on a server that has gone quiet.
             try await Task.sleep(nanoseconds: 30_000_000_000)
             throw URLError(.timedOut)
         }
 
-        func close() { lock.withLock { closeCount += 1 } }
+        private func waitForActivityEnd() async {
+            await withCheckedContinuation { continuation in
+                let alreadySeen = lock.withLock { () -> Bool in
+                    if activityEndSeen { return true }
+                    activityEndWaiter = continuation
+                    return false
+                }
+                if alreadySeen { continuation.resume() }
+            }
+        }
+
+        func close() {
+            let waiter: CheckedContinuation<Void, Never>? = lock.withLock {
+                closeCount += 1
+                let w = activityEndWaiter
+                activityEndWaiter = nil
+                return w
+            }
+            waiter?.resume()
+        }
+
+        private static func frameKind(_ data: Data) -> String? {
+            guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+            if root["setup"] != nil { return "setup" }
+            guard let realtime = root["realtimeInput"] as? [String: Any] else { return nil }
+            if realtime["activityStart"] != nil { return "activityStart" }
+            if realtime["activityEnd"] != nil { return "activityEnd" }
+            if realtime["audio"] != nil { return "audio" }
+            return nil
+        }
 
         /// What was actually put on the wire, in order, as decoded JSON keys.
         var sentKinds: [String] {
-            lock.withLock {
-                sent.compactMap { data in
-                    guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
-                    if root["setup"] != nil { return "setup" }
-                    guard let realtime = root["realtimeInput"] as? [String: Any] else { return nil }
-                    if realtime["activityStart"] != nil { return "activityStart" }
-                    if realtime["activityEnd"] != nil { return "activityEnd" }
-                    if realtime["audio"] != nil { return "audio" }
-                    return nil
-                }
-            }
+            lock.withLock { sent.compactMap(Self.frameKind) }
         }
     }
 
@@ -80,11 +126,16 @@ final class LiveTranscriptionSessionTests: XCTestCase {
     }
 
     private func setupCompleteFrame() -> Data { frame(["setupComplete": [:] as [String: Any]]) }
-    private func finalFrame(_ text: String) -> Data {
-        frame(["serverContent": ["inputTranscription": ["text": text]]])
+    private func finalFrame(_ text: String, turnComplete: Bool = false) -> Data {
+        var content: [String: Any] = ["inputTranscription": ["text": text]]
+        if turnComplete { content["turnComplete"] = true }
+        return frame(["serverContent": content])
     }
     private func partialFrame(_ text: String) -> Data {
         frame(["serverContent": ["interimInputTranscription": ["text": text]]])
+    }
+    private func turnCompleteFrame() -> Data {
+        frame(["serverContent": ["turnComplete": true]])
     }
 
     private func makeSession(_ transport: FakeTransport, ring: PCMRing = PCMRing()) -> LiveTranscriptionSession {
@@ -94,7 +145,10 @@ final class LiveTranscriptionSessionTests: XCTestCase {
     // MARK: - The happy path
 
     func testCleanSessionCompletesWithFinalText() async throws {
-        let transport = FakeTransport(script: [setupCompleteFrame(), finalFrame("Ship it on Friday.")])
+        let transport = FakeTransport(
+            script: [setupCompleteFrame()],
+            afterActivityEnd: [finalFrame("Ship it on Friday.", turnComplete: true)]
+        )
         let session = makeSession(transport)
         try await session.start()
         session.enqueue(Data(repeating: 0x01, count: 3_328))
@@ -103,36 +157,88 @@ final class LiveTranscriptionSessionTests: XCTestCase {
         XCTAssertEqual(outcome, .completed("Ship it on Friday."))
     }
 
-    func testFinalAccumulationMatchesTranscriptionMode() async throws {
-        let smartTransport = FakeTransport(script: [
-            setupCompleteFrame(),
-            finalFrame("Ship it"),
-            finalFrame("Ship it on Friday."),
-        ])
+    func testFinishWaitsForPostActivityEndFinalAndMatchesMode() async throws {
+        // Mid-turn final lands before activityEnd; the authoritative completion
+        // arrives 120ms AFTER activityEnd. Both modes must wait for turnComplete.
+        let smartTransport = FakeTransport(
+            script: [setupCompleteFrame(), finalFrame("Ship it")],
+            afterActivityEnd: [finalFrame("Ship it on Friday.", turnComplete: true)],
+            afterActivityEndDelayNanos: 120_000_000
+        )
         let smartSession = LiveTranscriptionSession(transport: smartTransport, setup: LiveSetup(smart: true))
         try await smartSession.start()
-        try await Task.sleep(nanoseconds: 120_000_000)
+        try await Task.sleep(nanoseconds: 80_000_000)
         let smartOutcome = await smartSession.finish(deadline: 2.0)
         XCTAssertEqual(smartOutcome, .completed("Ship it on Friday."),
-                       "SMART finals are cumulative and must replace earlier finals")
+                       "SMART must wait for turnComplete and replace earlier cumulative finals")
 
-        let verbatimTransport = FakeTransport(script: [
-            setupCompleteFrame(),
-            finalFrame("Ship it."),
-            finalFrame("On Friday."),
-        ])
+        let verbatimTransport = FakeTransport(
+            script: [setupCompleteFrame(), finalFrame("Ship it.")],
+            afterActivityEnd: [finalFrame("On Friday."), frame(["serverContent": ["generationComplete": true]])],
+            afterActivityEndDelayNanos: 120_000_000
+        )
         let verbatimSession = LiveTranscriptionSession(transport: verbatimTransport, setup: LiveSetup(smart: false))
         try await verbatimSession.start()
-        try await Task.sleep(nanoseconds: 120_000_000)
+        try await Task.sleep(nanoseconds: 80_000_000)
         let verbatimOutcome = await verbatimSession.finish(deadline: 2.0)
         XCTAssertEqual(verbatimOutcome, .completed("Ship it. On Friday."),
-                       "VERBATIM finals are incremental segments and must append")
+                       "VERBATIM must wait for generationComplete/turnComplete and append segments")
+    }
+
+    func testMidTurnFinalWithoutTurnCompletionFallsBack() async throws {
+        let transport = FakeTransport(script: [setupCompleteFrame(), finalFrame("Ship it")])
+        let session = makeSession(transport)
+        try await session.start()
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let outcome = await session.finish(deadline: 0.3)
+        guard case .unusable(let why) = outcome else {
+            return XCTFail("unconfirmed turn must not insert a potentially truncated transcript: \(outcome)")
+        }
+        XCTAssertEqual(LiveStats.classify(why), .noFinal)
+    }
+
+    func testCombinedInterimAndFinalAndSmartClearAreDecoded() async throws {
+        let combined = frame([
+            "serverContent": [
+                "interimInputTranscription": ["text": "maybe"],
+                "inputTranscription": ["text": "approved"],
+                "turnComplete": true,
+            ],
+        ])
+        let combinedSession = LiveTranscriptionSession(
+            transport: FakeTransport(script: [setupCompleteFrame(), combined]),
+            setup: LiveSetup(smart: true)
+        )
+        try await combinedSession.start()
+        let combinedOutcome = await combinedSession.finish(deadline: 2.0)
+        XCTAssertEqual(combinedOutcome, .completed("approved"))
+
+        // Voice edit clearing text emits inputTranscription with text omitted.
+        let clearFrame = frame([
+            "serverContent": [
+                "inputTranscription": [:] as [String: Any],
+                "turnComplete": true,
+            ],
+        ])
+        let clearedSession = LiveTranscriptionSession(
+            transport: FakeTransport(
+                script: [setupCompleteFrame(), finalFrame("old words")],
+                afterActivityEnd: [clearFrame]
+            ),
+            setup: LiveSetup(smart: true)
+        )
+        try await clearedSession.start()
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let clearedOutcome = await clearedSession.finish(deadline: 2.0)
+        guard case .unusable = clearedOutcome else {
+            return XCTFail("SMART clear frame must wipe prior text, got \(clearedOutcome)")
+        }
     }
 
     /// The ordering guarantee that stops the user's last words being cut off:
     /// activityEnd must reach the wire AFTER every audio chunk queued before it.
     func testActivityEndNeverOvertakesQueuedAudio() async throws {
-        let transport = FakeTransport(script: [setupCompleteFrame(), finalFrame("done")])
+        let transport = FakeTransport(script: [setupCompleteFrame(), finalFrame("done", turnComplete: true)])
         let session = makeSession(transport)
         try await session.start()
         for _ in 0..<12 { session.enqueue(Data(repeating: 0x02, count: 3_328)) }
@@ -147,7 +253,7 @@ final class LiveTranscriptionSessionTests: XCTestCase {
     }
 
     func testSetupIsSentBeforeActivityStart() async throws {
-        let transport = FakeTransport(script: [setupCompleteFrame(), finalFrame("x")])
+        let transport = FakeTransport(script: [setupCompleteFrame(), finalFrame("x", turnComplete: true)])
         let session = makeSession(transport)
         try await session.start()
         _ = await session.finish(deadline: 1.0)
@@ -163,7 +269,7 @@ final class LiveTranscriptionSessionTests: XCTestCase {
     func testDroppedAudioDisqualifiesTheSession() async throws {
         // A ring so small that streaming more than a second guarantees eviction.
         let ring = PCMRing(seconds: 1.0)
-        let transport = FakeTransport(script: [setupCompleteFrame(), finalFrame("…by Friday.")])
+        let transport = FakeTransport(script: [setupCompleteFrame(), finalFrame("…by Friday.", turnComplete: true)])
         let session = LiveTranscriptionSession(transport: transport, setup: LiveSetup(), ring: ring)
         // Fill before start so nothing can drain it: the socket is not pumping yet.
         for _ in 0..<40 { ring.append(Data(repeating: 0x03, count: 3_328)) }
@@ -254,7 +360,7 @@ final class LiveTranscriptionSessionTests: XCTestCase {
             setupCompleteFrame(),
             partialFrame("ship it on fry"),
             partialFrame("ship it on friday"),
-            finalFrame("Ship it on Friday."),
+            finalFrame("Ship it on Friday.", turnComplete: true),
         ])
         let session = makeSession(transport)
         try await session.start()
@@ -297,7 +403,7 @@ final class LiveTranscriptionSessionTests: XCTestCase {
     }
 
     func testEmptyFinalIsUnusable() async throws {
-        let transport = FakeTransport(script: [setupCompleteFrame(), finalFrame("   ")])
+        let transport = FakeTransport(script: [setupCompleteFrame(), finalFrame("   ", turnComplete: true)])
         let session = makeSession(transport)
         try await session.start()
         try await Task.sleep(nanoseconds: 120_000_000)

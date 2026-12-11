@@ -28,10 +28,11 @@ public final class DictationCoordinator: ObservableObject {
     @Published public private(set) var lastResult: String?
     @Published public private(set) var coachingHint: String?
 
-    /// "Delete All History" should also forget the paste-last buffer — a user
-    /// wiping their words expects them gone from everywhere we hold them.
+    /// "Delete All History" forgets the paste-last buffer and invalidates any
+    /// detached cancel teardown so a deleted folder cannot reappear in History.
     public func clearLastResult() {
         lastResult = nil
+        historyEpoch &+= 1
     }
 
     public struct Session {
@@ -87,10 +88,16 @@ public final class DictationCoordinator: ObservableObject {
     /// The in-flight transcription task — cancelled when the user cancels the
     /// session (audit L8: Esc previously left the network work running).
     private var inFlightTask: Task<Void, Never>?
+    private struct PendingCancel {
+        let session: Session
+        let historyEpoch: UInt64
+    }
+
     private var finalizeTask: Task<Void, Never>?
     /// Sessions cancelled while `.finalizing` still owns the audio engine; keyed
     /// by ID so teardown writes or discards only its own folder.
-    private var cancelledFinalizingSessions: [UUID: Session] = [:]
+    private var cancelledFinalizingSessions: [UUID: PendingCancel] = [:]
+    private var historyEpoch: UInt64 = 0
 
     /// Folder of the live session, if any — Delete All must not sweep it (audit L7).
     public var activeSessionFolder: URL? { session?.folder }
@@ -329,31 +336,7 @@ public final class DictationCoordinator: ObservableObject {
 
             let capture = audioFactory()
             self.capture = capture
-            capture.onLevel = { [weak self] level in
-                Task { @MainActor [weak self] in
-                    self?.ingestLevel(level, updatingMeter: true)
-                }
-            }
-            capture.onDeviceChange = { [weak self] message in
-                Log.audio.info("device change surfaced: \(message, privacy: .public)")
-                // Mid-recording mic switch must be VISIBLE — an AirPods
-                // auto-connect changes what's being recorded (production pass 2).
-                Task { @MainActor [weak self] in
-                    if case .recording = self?.state {
-                        self?.coachingHint = message
-                    }
-                }
-            }
-            capture.onWriteFailure = { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.handleWriteFailure()
-                }
-            }
-            capture.onEngineDied = { [weak self] message in
-                Task { @MainActor [weak self] in
-                    self?.handleEngineDeath(message)
-                }
-            }
+            wireCaptureCallbacks(capture, sessionID: id)
             // Prewarm-on-keydown: engine starts before grammar classification so
             // t=0 audio is never lost (VoiceInk #687 is the canonical race).
             // Deferred ONE runloop turn: engine.start() blocks the main thread
@@ -412,7 +395,9 @@ public final class DictationCoordinator: ObservableObject {
                 Task { [weak self] in
                     do { try await live.begin() } catch {
                         Log.transcription.info("live session did not open (\(error)) — this dictation uploads instead")
-                        await MainActor.run { self?.liveActiveForSession = false }
+                        await MainActor.run {
+                            self?.onCurrentSession(sessionID) { self?.liveActiveForSession = false }
+                        }
                     }
                 }
             }
@@ -536,7 +521,7 @@ public final class DictationCoordinator: ObservableObject {
         let sessionID = activeSession.id
         finalizeTask = Task { @MainActor [weak self] in
             if wasSpeaking, let engine {
-                await self?.captureTrailingSpeech(from: engine)
+                await self?.captureTrailingSpeech(from: engine, sessionID: sessionID)
             }
             let result = await engine?.stop()
             self?.finishFinalizing(sessionID: sessionID, result: result)
@@ -544,8 +529,8 @@ public final class DictationCoordinator: ObservableObject {
     }
 
     private func finishFinalizing(sessionID: UUID, result: AudioCaptureResult?) {
-        if let cancelled = cancelledFinalizingSessions.removeValue(forKey: sessionID) {
-            completeCancel(session: cancelled, result: result)
+        if let pending = cancelledFinalizingSessions.removeValue(forKey: sessionID) {
+            completeCancel(pending, result: result)
             return
         }
         completeFinalize(
@@ -556,7 +541,7 @@ public final class DictationCoordinator: ObservableObject {
 
     /// Keep the mic open past key-up until the user actually stops talking.
     /// Returns as soon as they're quiet — capped so it can never hang.
-    private func captureTrailingSpeech(from engine: AudioCapturing) async {
+    private func captureTrailingSpeech(from engine: AudioCapturing, sessionID: UUID) async {
         // Real elapsed time, not the injectable session clock: this is about how
         // long actual audio keeps arriving.
         let start = DispatchTime.now()
@@ -568,7 +553,9 @@ public final class DictationCoordinator: ObservableObject {
         engine.onLevel = { [weak self] level in
             // updatingMeter: false — the pill already shows .finalizing; this is
             // about hearing whether they are still talking, not drawing bars.
-            Task { @MainActor [weak self] in self?.ingestLevel(level, updatingMeter: false) }
+            Task { @MainActor [weak self] in
+                self?.onCurrentSession(sessionID) { self?.ingestLevel(level, updatingMeter: false) }
+            }
         }
         while !Task.isCancelled, elapsed(since: start) < Self.trailingCaptureCap {
             do {
@@ -831,12 +818,12 @@ public final class DictationCoordinator: ObservableObject {
 
         // Detach immediately so live sockets abort now and a fast new session
         // cannot be clobbered when async capture teardown finishes.
-        let cancelledSession = session
+        let pending = session.map { PendingCancel(session: $0, historyEpoch: historyEpoch) }
         session = nil
 
         if let finalizing = finalizeTask {
             finalizeTask = nil
-            cancelledSession.map { cancelledFinalizingSessions[$0.id] = $0 }
+            pending.map { cancelledFinalizingSessions[$0.session.id] = $0 }
             finalizing.cancel()
             return
         }
@@ -848,17 +835,21 @@ public final class DictationCoordinator: ObservableObject {
             capture = nil
             Task { @MainActor [weak self] in
                 let result = await engine.stop()
-                self?.completeCancel(session: cancelledSession, result: result)
+                self?.completeCancel(pending, result: result)
             }
             return
         }
-        completeCancel(session: cancelledSession, result: nil)
+        completeCancel(pending, result: nil)
     }
 
-    private func completeCancel(session cancelledSession: Session?, result: AudioCaptureResult?) {
-        guard var cancelled = cancelledSession else { return }
-        let elapsed = max(0, now().timeIntervalSince(cancelled.startedAt))
-        let duration = result?.durationSeconds ?? cancelled.meta.audioDurationSeconds ?? elapsed
+    private func completeCancel(_ pending: PendingCancel?, result: AudioCaptureResult?) {
+        guard let pending else { return }
+        var cancelled = pending.session
+        if pending.historyEpoch != historyEpoch || !FileManager.default.fileExists(atPath: cancelled.folder.path) {
+            try? FileManager.default.removeItem(at: cancelled.folder)
+            return
+        }
+        let duration = result?.durationSeconds ?? cancelled.meta.audioDurationSeconds ?? 0
         let hasTranscript = cancelled.meta.rawTranscript != nil
         if hasTranscript || duration >= Self.cancelKeepThreshold {
             // Long cancels stay recoverable — History shows them with Retry.
@@ -870,6 +861,41 @@ public final class DictationCoordinator: ObservableObject {
             // Blips and short deliberate cancels leave no trace: the pill already
             // gave feedback in the moment; hidden audio is pure liability.
             discardSessionArtifacts(for: cancelled)
+        }
+    }
+
+    private func onCurrentSession(_ sessionID: UUID, _ action: () -> Void) {
+        guard session?.id == sessionID else { return }
+        action()
+    }
+
+    private func wireCaptureCallbacks(_ capture: AudioCapturing, sessionID: UUID) {
+        capture.onLevel = { [weak self] level in
+            Task { @MainActor [weak self] in
+                self?.onCurrentSession(sessionID) { self?.ingestLevel(level, updatingMeter: true) }
+            }
+        }
+        capture.onDeviceChange = { [weak self] message in
+            Log.audio.info("device change surfaced: \(message, privacy: .public)")
+            // Mid-recording mic switch must be VISIBLE — an AirPods
+            // auto-connect changes what's being recorded (production pass 2).
+            Task { @MainActor [weak self] in
+                self?.onCurrentSession(sessionID) {
+                    if case .recording = self?.state {
+                        self?.coachingHint = message
+                    }
+                }
+            }
+        }
+        capture.onWriteFailure = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.onCurrentSession(sessionID) { self?.handleWriteFailure() }
+            }
+        }
+        capture.onEngineDied = { [weak self] message in
+            Task { @MainActor [weak self] in
+                self?.onCurrentSession(sessionID) { self?.handleEngineDeath(message) }
+            }
         }
     }
 

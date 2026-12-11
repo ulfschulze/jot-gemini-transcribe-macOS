@@ -71,6 +71,7 @@ public actor LiveTranscriptionSession {
     private var failure: String?
     private var didSetup = false
     private var activityEndFlushed = false
+    private var turnCompleted = false
     private var closed = false
 
     /// Partials for the HUD. Separate from the outcome on purpose — nothing that
@@ -115,16 +116,17 @@ public actor LiveTranscriptionSession {
             let remaining = deadline.timeIntervalSinceNow
             guard remaining > 0 else { break }
             let frame = try await Self.receive(from: transport, within: remaining)
-            guard let event = LiveProtocol.decode(frame) else { continue }
-            switch event {
-            case .setupComplete:
-                didSetup = true
-            case .failed(let why):
-                throw LiveError.refused(why)
-            default:
-                continue
+            for event in LiveProtocol.decodeEvents(frame) {
+                switch event {
+                case .setupComplete:
+                    didSetup = true
+                case .failed(let why):
+                    throw LiveError.refused(why)
+                default:
+                    continue
+                }
             }
-            break
+            if didSetup { break }
         }
         guard didSetup else { throw LiveError.setupTimedOut }
 
@@ -183,32 +185,44 @@ public actor LiveTranscriptionSession {
         while !closed {
             do {
                 let frame = try await transport.receive()
-                guard let event = LiveProtocol.decode(frame) else { continue }
-                switch event {
-                case .partial(let text):
-                    latestPartial = text
-                    partialSink.yield(text)
-                case .final(let text):
-                    // SMART emits the cumulative transcript so far; VERBATIM emits incremental segments.
-                    if setup.smart {
-                        finals = [text]
-                    } else {
-                        finals.append(text)
-                    }
-                    latestPartial = ""
-                case .goAway:
-                    recordFailure("server sent goAway")
-                    return
-                case .failed(let why):
-                    recordFailure(why)
-                    return
-                case .setupComplete:
-                    continue
+                for event in LiveProtocol.decodeEvents(frame) {
+                    if !handleReceiveEvent(event) { return }
                 }
             } catch {
                 if !closed { recordFailure("receive failed: \(error)") }
                 return
             }
+        }
+    }
+
+    /// Returns false when the receive loop must stop.
+    private func handleReceiveEvent(_ event: LiveEvent) -> Bool {
+        switch event {
+        case .partial(let text):
+            latestPartial = text
+            partialSink.yield(text)
+            return true
+        case .final(let text):
+            // SMART emits the cumulative transcript so far (empty clears it);
+            // VERBATIM emits incremental segments.
+            if setup.smart {
+                finals = text.isEmpty ? [] : [text]
+            } else if !text.isEmpty {
+                finals.append(text)
+            }
+            latestPartial = ""
+            return true
+        case .turnComplete:
+            turnCompleted = true
+            return true
+        case .goAway:
+            recordFailure("server sent goAway")
+            return false
+        case .failed(let why):
+            recordFailure(why)
+            return false
+        case .setupComplete:
+            return true
         }
     }
 
@@ -237,14 +251,18 @@ public actor LiveTranscriptionSession {
         if let failure { close(); return .unusable(failure) }
         guard activityEndFlushed else { close(); return .unusable("activityEnd never flushed") }
 
-        // A final may already have arrived. Otherwise wait, briefly.
+        // Wait for the server's turn completion after activityEnd so mid-turn
+        // finals can never close the socket before the user's last words land.
         let finalDeadline = Date().addingTimeInterval(deadline)
-        while finals.isEmpty, failure == nil, Date() < finalDeadline {
+        while !turnCompleted, failure == nil, Date() < finalDeadline {
             try? await Task.sleep(nanoseconds: 30_000_000)
         }
         close()
 
         if let failure { return .unusable(failure) }
+        guard turnCompleted else {
+            return .unusable("no final turn completion before deadline")
+        }
         guard !finals.isEmpty else { return .unusable("no final transcript before deadline") }
         if ring.didDrop { return .unusable("dropped \(ring.droppedChunks) chunks — stream is truncated") }
 

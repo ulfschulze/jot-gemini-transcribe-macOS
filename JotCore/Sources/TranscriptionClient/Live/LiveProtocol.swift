@@ -25,8 +25,10 @@ public enum LiveEvent: Equatable, Sendable {
     /// This must never reach the cursor, History, or `rawTranscript`.
     case partial(String)
     /// Authoritative text for a finished speech segment. In SMART mode this is
-    /// already cleaned and formatted.
+    /// the cumulative cleaned transcript (empty string clears prior text).
     case final(String)
+    /// The server finished processing the current turn after `activityEnd`.
+    case turnComplete
     /// The server is closing the session — the 10-minute cap, or its own reasons.
     case goAway
     /// An error envelope. Terminal for the session.
@@ -103,50 +105,68 @@ public enum LiveProtocol {
         (try? JSONSerialization.data(withJSONObject: ["realtimeInput": ["activityEnd": [:] as [String: Any]]])) ?? Data()
     }
 
-    /// Decodes one server frame.
+    /// Decodes one server frame into all actionable events it carries, in order.
     ///
-    /// Returns nil for anything unrecognised. That is deliberate: an unknown
-    /// message is not a reason to tear down a session that is otherwise
-    /// transcribing someone's sentence, and the fallback to the batch path is
-    /// reserved for failures that actually cost words.
-    ///
-    /// Order matters. `interimInputTranscription` is checked before
-    /// `inputTranscription` because a single frame may carry both, and treating
-    /// an interim as final is the one mistake in this file that puts speculative
-    /// text on the user's cursor.
-    public static func decode(_ data: Data) -> LiveEvent? {
+    /// A single `serverContent` frame may carry multiple fields together (for
+    /// example an interim hypothesis alongside a final transcript, or a final
+    /// transcript alongside `turnComplete`), so returning every event prevents
+    /// dropping authoritative updates. Unrecognised frames return `[]`.
+    public static func decodeEvents(_ data: Data) -> [LiveEvent] {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return nil
+            return []
         }
         if root["setupComplete"] != nil || root["setup_complete"] != nil {
-            return .setupComplete
+            return [.setupComplete]
         }
         if let error = root["error"] as? [String: Any] {
             let message = error["message"] as? String ?? "unknown live error"
-            return .failed(message)
+            return [.failed(message)]
         }
-        let content = (root["serverContent"] ?? root["server_content"]) as? [String: Any]
-        if let content {
-            if content["goAway"] != nil || content["go_away"] != nil { return .goAway }
-            if let text = transcriptText(content, "interimInputTranscription", "interim_input_transcription") {
-                return .partial(text)
-            }
-            if let text = transcriptText(content, "inputTranscription", "input_transcription") {
-                return .final(text)
-            }
+        var events: [LiveEvent] = []
+        if let content = (root["serverContent"] ?? root["server_content"]) as? [String: Any] {
+            events.append(contentsOf: decodeServerContent(content))
         }
-        if root["goAway"] != nil || root["go_away"] != nil { return .goAway }
-        return nil
+        if root["goAway"] != nil || root["go_away"] != nil {
+            events.append(.goAway)
+        }
+        return events
+    }
+
+    public static func decode(_ data: Data) -> LiveEvent? {
+        decodeEvents(data).first
+    }
+
+    private static func decodeServerContent(_ content: [String: Any]) -> [LiveEvent] {
+        var events: [LiveEvent] = []
+        if content["goAway"] != nil || content["go_away"] != nil {
+            events.append(.goAway)
+        }
+        if let text = transcriptText(content, "interimInputTranscription", "interim_input_transcription"),
+           !text.isEmpty {
+            events.append(.partial(text))
+        }
+        // Presence of inputTranscription is authoritative even with unset/empty
+        // text (SMART voice edits such as "Delete everything" clear the buffer).
+        if let text = transcriptText(content, "inputTranscription", "input_transcription") {
+            events.append(.final(text))
+        }
+        if isTrue(content, "generationComplete", "generation_complete")
+            || isTrue(content, "turnComplete", "turn_complete") {
+            events.append(.turnComplete)
+        }
+        return events
     }
 
     /// Accepts both camelCase and snake_case because the two documented clients
-    /// disagree about which the socket speaks, and guessing wrong here would look
-    /// exactly like a model that transcribes nothing.
+    /// disagree about which the socket speaks. Returns `""` when the node is
+    /// present with `text` omitted so SMART clear frames stay distinguishable
+    /// from absent fields.
     private static func transcriptText(_ content: [String: Any], _ camel: String, _ snake: String) -> String? {
-        guard let node = (content[camel] ?? content[snake]) as? [String: Any],
-              let text = node["text"] as? String,
-              !text.isEmpty
-        else { return nil }
-        return text
+        guard let node = (content[camel] ?? content[snake]) as? [String: Any] else { return nil }
+        return (node["text"] as? String) ?? ""
+    }
+
+    private static func isTrue(_ content: [String: Any], _ camel: String, _ snake: String) -> Bool {
+        ((content[camel] ?? content[snake]) as? Bool) == true
     }
 }

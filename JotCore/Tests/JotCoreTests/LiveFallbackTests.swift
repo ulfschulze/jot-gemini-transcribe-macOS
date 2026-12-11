@@ -68,7 +68,7 @@ final class LiveFallbackTests: XCTestCase {
     func testCleanReconciledStreamIsUsable() async throws {
         let (transcriber, _) = makeTranscriber(script: [
             frame(["setupComplete": [:] as [String: Any]]),
-            frame(["serverContent": ["inputTranscription": ["text": "Ship it Friday."]]]),
+            frame(["serverContent": ["inputTranscription": ["text": "Ship it Friday."], "turnComplete": true]]),
         ])
         try await transcriber.begin()
         // 800 frames of audio = 1,600 bytes.
@@ -83,7 +83,7 @@ final class LiveFallbackTests: XCTestCase {
     func testByteMismatchIsRejectedEvenWithCleanText() async throws {
         let (transcriber, _) = makeTranscriber(script: [
             frame(["setupComplete": [:] as [String: Any]]),
-            frame(["serverContent": ["inputTranscription": ["text": "…by Friday."]]]),
+            frame(["serverContent": ["inputTranscription": ["text": "…by Friday."], "turnComplete": true]]),
         ])
         try await transcriber.begin()
         transcriber.enqueue(Data(repeating: 0x01, count: 1_600))   // 800 frames streamed
@@ -98,7 +98,7 @@ final class LiveFallbackTests: XCTestCase {
     func testMoreBytesThanFramesIsAlsoRejected() async throws {
         let (transcriber, _) = makeTranscriber(script: [
             frame(["setupComplete": [:] as [String: Any]]),
-            frame(["serverContent": ["inputTranscription": ["text": "hello"]]]),
+            frame(["serverContent": ["inputTranscription": ["text": "hello"], "turnComplete": true]]),
         ])
         try await transcriber.begin()
         transcriber.enqueue(Data(repeating: 0x01, count: 4_000))
@@ -134,7 +134,7 @@ final class LiveFallbackTests: XCTestCase {
     func testReplacementRulesApplyToLiveText() async throws {
         let transport = LiveTranscriptionSessionTests.FakeTransport(script: [
             frame(["setupComplete": [:] as [String: Any]]),
-            frame(["serverContent": ["inputTranscription": ["text": "send it to Amar"]]]),
+            frame(["serverContent": ["inputTranscription": ["text": "send it to Amar"], "turnComplete": true]]),
         ])
         let session = LiveTranscriptionSession(transport: transport, setup: LiveSetup(), ring: PCMRing())
         let transcriber = LiveTranscriber(

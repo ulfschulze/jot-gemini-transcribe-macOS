@@ -107,6 +107,32 @@ final class LiveTranscriptionSessionTests: XCTestCase {
         XCTAssertEqual(outcome, .completed("Ship it on Friday."))
     }
 
+    func testSmartModeReplacesCumulativeFinals() async throws {
+        let transport = FakeTransport(script: [
+            setupCompleteFrame(),
+            finalFrame("Ship it"),
+            finalFrame("Ship it on Friday."),
+        ])
+        let session = LiveTranscriptionSession(transport: transport, setup: LiveSetup(smart: true))
+        try await session.start()
+        try await Task.sleep(nanoseconds: 120_000_000)
+        let outcome = await session.finish(deadline: 2.0)
+        XCTAssertEqual(outcome, .completed("Ship it on Friday."))
+    }
+
+    func testVerbatimModeAppendsIncrementalFinals() async throws {
+        let transport = FakeTransport(script: [
+            setupCompleteFrame(),
+            finalFrame("Ship it."),
+            finalFrame("On Friday."),
+        ])
+        let session = LiveTranscriptionSession(transport: transport, setup: LiveSetup(smart: false))
+        try await session.start()
+        try await Task.sleep(nanoseconds: 120_000_000)
+        let outcome = await session.finish(deadline: 2.0)
+        XCTAssertEqual(outcome, .completed("Ship it. On Friday."))
+    }
+
     /// The ordering guarantee that stops the user's last words being cut off:
     /// activityEnd must reach the wire AFTER every audio chunk queued before it.
     func testActivityEndNeverOvertakesQueuedAudio() async throws {

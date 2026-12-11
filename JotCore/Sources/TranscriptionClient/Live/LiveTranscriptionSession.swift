@@ -189,7 +189,12 @@ public actor LiveTranscriptionSession {
                     latestPartial = text
                     partialSink.yield(text)
                 case .final(let text):
-                    finals.append(text)
+                    // SMART emits the cumulative transcript so far; VERBATIM emits incremental segments.
+                    if setup.smart {
+                        finals = [text]
+                    } else {
+                        finals.append(text)
+                    }
                     latestPartial = ""
                 case .goAway:
                     recordFailure("server sent goAway")

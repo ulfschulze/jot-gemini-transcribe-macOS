@@ -35,7 +35,6 @@ final class DictationController {
     private var onboardingWindow: OnboardingWindowController?
     private var cancellables: Set<AnyCancellable> = []
 
-    private var previousState: DictationState = .idle
     private var sessionStartedAt: Date?
     private var elapsedTimer: Timer?
     private var slowTimer: Timer?
@@ -475,13 +474,7 @@ final class DictationController {
         }
     }
 
-    // MARK: - State → HUD/earcons (frame-synced: sound fires on the same tick)
-
-    /// Matches GeminiSweep's duration — the finished sentence stays up exactly
-    /// as long as the sweep across it takes.
-    private static let correctionHold: TimeInterval = 1.5
-    private var correctionHoldUntil = Date.distantPast
-    private var correctionDeferral: DispatchWorkItem?
+    // MARK: - State → HUD
 
     private func bind() {
         coordinator.$state
@@ -506,50 +499,15 @@ final class DictationController {
             }
             .store(in: &cancellables)
 
-        // Deliberately NOT routed through coachingHint: that sink calls
-        // showNotice(for: 3.0), which would arm a fresh three-second dismiss
-        // timer on every token and leave the pill flickering between states for
-        // the whole dictation.
         coordinator.$partialTranscript
             .receive(on: DispatchQueue.main)
             .sink { [weak self] text in
-                guard let self else { return }
-                // The session ends immediately after the correction lands, which
-                // clears this — and clearing it mid-sweep means the animation the
-                // whole treatment exists for is never actually seen. How long the
-                // finished sentence stays on screen is a display decision, so the
-                // display layer makes it: ignore the clear until the sweep is done.
-                if text.isEmpty, Date() < self.correctionHoldUntil { return }
-                self.hud.model.partial = text
-            }
-            .store(in: &cancellables)
-
-        coordinator.$correctedTranscript
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] text in
-                guard let self, !text.isEmpty else { return }
-                self.hud.model.corrected = text
-                self.hud.model.correction = self.coordinator.correctionSegments
-                // An edit needs longer on screen than a plain swap: the marked
-                // words have to be readable before they collapse.
-                let hold = self.coordinator.correctionSegments.isEmpty
-                    ? Self.correctionHold
-                    : CorrectionView.total + 0.35
-                self.correctionHoldUntil = Date().addingTimeInterval(hold)
-                // Clear it ourselves once the sweep has run, so the pill does not
-                // carry the last dictation's words into the next one.
-                DispatchQueue.main.asyncAfter(deadline: .now() + hold) { [weak self] in
-                    guard let self, self.coordinator.partialTranscript.isEmpty else { return }
-                    self.hud.model.partial = ""
-                    self.hud.model.corrected = ""
-                    self.hud.model.correction = []
-                }
+                self?.hud.model.partial = text
             }
             .store(in: &cancellables)
     }
 
     private func transition(to state: DictationState) {
-        defer { previousState = state }
         dismissTask?.cancel()
 
         // Esc must reach us even when the grammar is idle: in-flight transcription
@@ -569,13 +527,10 @@ final class DictationController {
 
         switch state {
         case .idle:
-            setPill(.idleDot)
+            setPill(.hidden)
             onStatusItemState?(.idle)
 
         case .warming:
-            correctionDeferral?.cancel()
-            correctionDeferral = nil
-            correctionHoldUntil = .distantPast
             sessionStartedAt = Date()
             hud.repositionToActiveScreen() // follow the dictation display (audit L14)
             setPill(.listening(locked: false))
@@ -599,21 +554,7 @@ final class DictationController {
         case .done(let outcome):
             clearSlowTimer()
             onStatusItemState?(.idle)
-            // The text has ALREADY landed at the cursor by now — insertion is not
-            // waiting on anything here. What waits is the pill: a correction that
-            // just fired needs its sweep to finish, and jumping straight to the
-            // success badge cuts it off mid-travel, which is exactly the "it just
-            // switched back and showed the new text" complaint. Only the visual
-            // is deferred, never the words.
-            let remaining = correctionHoldUntil.timeIntervalSinceNow
-            if remaining > 0 {
-                let work = DispatchWorkItem { [weak self] in self?.handleOutcome(outcome) }
-                correctionDeferral?.cancel()
-                correctionDeferral = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
-            } else {
-                handleOutcome(outcome)
-            }
+            handleOutcome(outcome)
 
         case .cancelled:
             clearSlowTimer()
@@ -636,7 +577,7 @@ final class DictationController {
         case .inserted:
             let words = coordinator.lastResult.map { $0.split(separator: " ").count }
             setPill(.success(words: words))
-            dismissAfter(0.7)
+            dismissAfter(0.45)
         case .copiedToClipboard:
             showNotice("Copied — press ⌘V to paste", for: 4.0)
         case .awaitingChip:
@@ -669,11 +610,7 @@ final class DictationController {
     // MARK: - Pill helpers
 
     private func setPill(_ state: PillState) {
-        if case .idleDot = state {
-            hud.model.state = .hidden
-        } else {
-            hud.model.state = state
-        }
+        hud.model.state = state
         if case .processing = state {} else {
             hud.model.slow = false
         }
@@ -724,9 +661,7 @@ final class DictationController {
         dismissTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             guard !Task.isCancelled, let self else { return }
-            // Re-derive from coordinator state — a hardcoded .idleDot after the
-            // 9-min cap warning stranded a HOT MIC behind the resting dot
-            // (production pass 2, P0). Terminal/idle states still land on the dot.
+            // Re-derive from coordinator state so a timed notice never hides an active recording.
             self.setPill(Self.restingPill(for: self.coordinator.state))
         }
     }
@@ -736,7 +671,7 @@ final class DictationController {
         case .warming: return .listening(locked: false)
         case .recording(let locked): return .listening(locked: locked)
         case .finalizing, .transcribing, .inserting: return .processing
-        default: return .idleDot
+        default: return .hidden
         }
     }
 

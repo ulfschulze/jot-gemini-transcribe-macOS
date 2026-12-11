@@ -24,10 +24,10 @@ struct WaveformView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private static let barWidth: CGFloat = 6
-    private static let gap: CGFloat = 4
-    private static let minHeight: CGFloat = 6
-    private static let maxHeight: CGFloat = 38
+    private static let barWidth: CGFloat = 5
+    private static let gap: CGFloat = 3
+    private static let minHeight: CGFloat = 5
+    private static let maxHeight: CGFloat = 24
     /// Per-bar personality: center bar leads, neighbors follow.
     private static let weights: [CGFloat] = [0.6, 0.88, 1.0, 0.8, 0.55]
     private static let phases: [Double] = [0.0, 0.9, 1.7, 2.6, 3.4]
@@ -94,9 +94,9 @@ struct WaveformView: View {
 
     private func barHeight(index: Int, time: Double) -> CGFloat {
         if processing {
-            // Gentle 4-phase chase between 10 and 22pt, staggered — "thinking".
+            // Gentle 4-phase chase between 7 and 17pt, staggered — "thinking".
             let phase = sin(time * 2 * .pi / 1.4 + Self.phases[index])
-            return 16 + phase * 6
+            return 12 + phase * 5
         }
         // Target = level-reactive rise with strong per-bar speech shimmer; the
         // smoother gives it fast attack (bars leap with your voice) and slow

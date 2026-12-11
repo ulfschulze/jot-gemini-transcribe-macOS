@@ -50,8 +50,6 @@ enum JotUI {
         static let gYellow = Color(hex: 0xFBBC04)
         static let gGreen = Color(hex: 0x34A853)
         static let brandQuad: [Color] = [gBlue, gRed, gYellow, gGreen]
-        /// The classic "AI shimmer" — appears exclusively in the processing state.
-        static let aiShimmer: [Color] = [Color(hex: 0x4285F4), Color(hex: 0x9B72CB), Color(hex: 0xD96570)]
 
         private static func dyn(light: UInt32, dark: UInt32) -> Color {
             Color(nsColor: NSColor(name: nil) { appearance in

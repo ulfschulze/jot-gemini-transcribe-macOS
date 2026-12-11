@@ -12,14 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import JotCore
 import SwiftUI
 
-/// The pill's semantic state — a pure projection of coordinator state
-/// (experience spec owns all timing/lifecycle; critic reconciliation #7).
+/// The pill's semantic state — a pure projection of coordinator state.
 enum PillState: Equatable {
     case hidden
-    case idleDot
     case listening(locked: Bool)
     case processing
     case success(words: Int?)
@@ -31,18 +28,11 @@ enum PillState: Equatable {
 
 @MainActor
 final class PillModel: ObservableObject {
-    @Published var state: PillState = .idleDot
+    @Published var state: PillState = .hidden
     @Published var level: Float = 0
     @Published var elapsed: TimeInterval = 0
     /// Still-working slow state (>3s in processing — TimeoutPolicy.slowStateUI).
     @Published var slow = false
-    /// Live mode's speculative transcript, shown while the user speaks. Display
-    /// only: this is a guess the model is still revising, and it is never what
-    /// gets inserted.
+    /// Live mode's speculative transcript, shown while speaking. Display only.
     @Published var partial: String = ""
-    /// Changes once per dictation, when the finished transcript replaces the
-    /// running guess. Drives the Gemini sweep.
-    @Published var corrected: String = ""
-    /// The kept/cut runs to animate. Empty means show plain text.
-    @Published var correction: [TranscriptDiff.Segment] = []
 }

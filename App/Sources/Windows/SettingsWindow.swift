@@ -230,7 +230,6 @@ struct GeneralPane: View {
     private let settings = SettingsStore()
 
     @State private var hotkey = SettingsStore().hotkeyKey
-    @State private var doubleTapLock = SettingsStore().doubleTapLockEnabled
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
@@ -244,10 +243,6 @@ struct GeneralPane: View {
                 .onChange(of: hotkey) { _, newKey in
                     settings.setHotkeyKey(newKey)
                 }
-                Toggle("Double-tap to lock hands-free", isOn: $doubleTapLock)
-                    .onChange(of: doubleTapLock) { _, enabled in
-                        settings.setDoubleTapLock(enabled)
-                    }
             } footer: {
                 Text("Hold to talk. Tap Space while holding to go hands-free. Esc cancels.")
             }
@@ -274,22 +269,14 @@ struct GeneralPane: View {
         }
         // Login-item state lives in macOS, not in our defaults, so it can change
         // with the app running — System Settings › General › Login Items turns it
-        // off without telling us. A stale ON toggle is worse than cosmetic here:
-        // the onChange guard above compares against the REAL status, so tapping
-        // the stale toggle decides nothing changed and silently does nothing.
-        // Re-reading on appear also covers reopening the window.
+        // off without telling us. Re-read on appear so the toggle stays truthful.
         .onAppear {
             launchAtLogin = SMAppService.mainApp.status == .enabled
             hotkey = settings.hotkeyKey
-            doubleTapLock = settings.doubleTapLockEnabled
         }
-        // The other panes guard the same way; these two can move under us from
-        // the DEBUG jot://set driver.
         .onReceive(NotificationCenter.default.publisher(for: .gtSettingDidChange).receive(on: RunLoop.main)) { note in
-            switch note.object as? String {
-            case "hotkeyKey": hotkey = settings.hotkeyKey
-            case "doubleTapLock": doubleTapLock = settings.doubleTapLockEnabled
-            default: break
+            if note.object as? String == "hotkeyKey" {
+                hotkey = settings.hotkeyKey
             }
         }
     }
@@ -299,23 +286,11 @@ struct GeneralPane: View {
 
 struct DictationPane: View {
     private let settings = SettingsStore()
-    @State private var sounds = SettingsStore().soundsEnabled
     @State private var smartTranscription = SettingsStore().smartTranscriptionEnabled
-    @State private var showIdleDot = SettingsStore().showIdleIndicator
-    @State private var noiseHandling = SettingsStore().experimentalNoiseHandling
     @State private var liveTranscription = SettingsStore().liveTranscription
 
     var body: some View {
         Form {
-            Section {
-                Toggle("Sounds", isOn: $sounds)
-                    .onChange(of: sounds) { _, enabled in settings.setSoundsEnabled(enabled) }
-                Toggle("Show resting indicator", isOn: $showIdleDot)
-                    .onChange(of: showIdleDot) { _, show in settings.setShowIdleIndicator(show) }
-            } footer: {
-                Text("The resting dot grows into a Dictate button on hover; click it for hands-free. Off = the pill appears only while dictating.")
-            }
-
             Section {
                 Toggle("Smart transcription", isOn: $smartTranscription)
                     .onChange(of: smartTranscription) { _, enabled in
@@ -326,20 +301,14 @@ struct DictationPane: View {
             }
 
             Section {
-                Toggle("Better hearing in loud rooms", isOn: $noiseHandling)
-                    .onChange(of: noiseHandling) { _, enabled in
-                        settings.setExperimentalNoiseHandling(enabled)
-                    }
                 Toggle("Live transcription", isOn: $liveTranscription)
                     .onChange(of: liveTranscription) { _, enabled in
                         settings.setLiveTranscription(enabled)
                         if enabled { LiveStats().clearStreak() }
                     }
-            } header: {
-                Text("Experimental")
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Loud rooms judges your voice against the actual room noise instead of a fixed level. Live streams your voice as you speak instead of uploading at the end — if the connection stumbles it quietly falls back to the normal upload, so nothing is ever lost.")
+                    Text("Streams audio over a WebSocket as you speak instead of uploading at key-up. Falls back automatically to batch upload if the stream stumbles.")
                     if let summary = LiveStats().summary {
                         Text(summary)
                     }
@@ -352,9 +321,6 @@ struct DictationPane: View {
             }
             if note.object as? String == "liveTranscription" {
                 liveTranscription = settings.liveTranscription
-            }
-            if note.object as? String == "experimentalNoiseHandling" {
-                noiseHandling = settings.experimentalNoiseHandling
             }
         }
     }

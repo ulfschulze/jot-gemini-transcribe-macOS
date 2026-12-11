@@ -100,20 +100,6 @@ public actor GeminiClient {
         }
     }
 
-    /// First model in `candidates` this key can actually reach, or nil if none.
-    /// Onboarding runs this so "your key works" means the whole pipeline works,
-    /// not just that the key authenticates.
-    public func resolveAvailableModel(from candidates: [String], endpoint: URL) async -> String? {
-        for model in candidates {
-            var request = URLRequest(url: endpoint.appendingPathComponent("v1beta/models/\(model)"))
-            request.timeoutInterval = 8
-            applyAuth(&request)
-            guard let (_, response) = try? await session.data(for: request) else { continue }
-            if (response as? HTTPURLResponse)?.statusCode == 200 { return model }
-        }
-        return nil
-    }
-
     // MARK: - Core
 
     /// Shared transport for Gemini calls: auth, the true wall-clock deadline,

@@ -27,7 +27,6 @@ final class DictationController {
     private let warmEngines = WarmEnginePool()
     private let engine = EventTapEngine(key: .fn)
     private let hud = PillHUDController()
-    private let earcons = EarconPlayer()
     private let transcriptionService: GeminiTranscriptionService
     private let historyStore: HistoryStore?
     private var recoveryScanner: RecoveryScanner?
@@ -148,11 +147,6 @@ final class DictationController {
                 self?.coordinator.handle(.finalize)
             }
         }
-        NotificationCenter.default.addObserver(forName: .pillDotTapped, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.startHandsFree()
-            }
-        }
         // Settings must take effect the moment they're flipped — not on the next
         // unrelated pill transition (dogfood: resting-dot toggle "didn't work").
         NotificationCenter.default.addObserver(forName: .gtSettingDidChange, object: nil, queue: .main) { [weak self] note in
@@ -257,10 +251,7 @@ final class DictationController {
                 if self.needsOnboarding {
                     self.reportSetupIncomplete()
                 }
-            },
-            // Try-It's reveal card reads the freshest record to show what the
-            // cleanup pass did to the user's own words.
-            latestRecord: { [historyStore] in historyStore?.records(limit: 1).first }
+            }
         )
         onboardingWindow = window
         window.showWindow(nil)
@@ -281,23 +272,13 @@ final class DictationController {
     }
 
     func applyHotkeySettings() {
-        let settings = SettingsStore()
-        engine.setKey(settings.hotkeyKey)
-        engine.setDoubleTapLockEnabled(settings.doubleTapLockEnabled)
+        engine.setKey(SettingsStore().hotkeyKey)
     }
 
     private func applySettingChange(key: String?) {
         switch key {
-        case "showIdleIndicator":
-            // Re-apply only when resting — setPill maps idleDot ⇄ hidden by the
-            // setting; never touch an active session's pill.
-            if hud.model.state == .idleDot || hud.model.state == .hidden {
-                setPill(.idleDot)
-            }
-        case "hotkeyKey", "doubleTapLock":
+        case "hotkeyKey":
             applyHotkeySettings()
-            // The menu-bar status line names the key — keep it truthful, but
-            // never overwrite an attention message ("Grant Accessibility…").
             if engineActive, KeychainStore.loadAPIKey() != nil {
                 onStatusChange?("Ready — hold \(SettingsStore().hotkeyKey.displayName) to dictate")
             }
@@ -344,7 +325,7 @@ final class DictationController {
 
         let scanner = RecoveryScanner(store: historyStore, transcription: transcriptionService)
         scanner.onRecovered = { [weak self] message in
-            self?.showBackgroundNotice(message, for: 4.0, sound: .success)
+            self?.showBackgroundNotice(message, for: 4.0)
         }
         recoveryScanner = scanner
 
@@ -353,7 +334,7 @@ final class DictationController {
             let message = count == 1
                 ? "Your queued dictation is ready — it's in History"
                 : "\(count) queued dictations are ready — they're in History"
-            self?.showBackgroundNotice(message, for: 4.0, sound: .success)
+            self?.showBackgroundNotice(message, for: 4.0)
         }
         queue.onDrainBlocked = { [weak self] error in
             let message: String
@@ -362,7 +343,7 @@ final class DictationController {
             } else {
                 message = "Daily quota reached — queued dictations will retry later"
             }
-            self?.showBackgroundNotice(message, for: 5.0, sound: nil)
+            self?.showBackgroundNotice(message, for: 5.0)
         }
         retryQueue = queue
 
@@ -404,11 +385,11 @@ final class DictationController {
                         guard let self, let queue = self.retryQueue else { return }
                         switch await queue.retrySingle(record) {
                         case .stillOffline:
-                            self.showNotice("Still offline — will retry automatically when you're back", for: 4.0, sound: nil)
+                            self.showNotice("Still offline — will retry automatically when you're back", for: 4.0)
                         case .busy:
-                            self.showNotice("Already retrying your queued dictations…", for: 2.5, sound: nil)
+                            self.showNotice("Already retrying your queued dictations…", for: 2.5)
                         case .failed:
-                            self.showNotice("Retry didn't work — the row has the details", for: 3.0, sound: nil)
+                            self.showNotice("Retry didn't work — the row has the details", for: 3.0)
                         case .recovered, .blocked, .alreadyDone:
                             break // recovered → drain notice; blocked → onDrainBlocked notice
                         }
@@ -473,7 +454,7 @@ final class DictationController {
     func pasteLastTranscript() {
         guard let text = coordinator.lastResult else {
             // A silent no-op reads as a broken menu item.
-            showNotice("Nothing to paste yet — dictate something first", for: 2.5, sound: nil)
+            showNotice("Nothing to paste yet — dictate something first", for: 2.5)
             return
         }
         Task { @MainActor [weak self] in
@@ -487,9 +468,9 @@ final class DictationController {
             case .inserted:
                 break
             case .fellBackToClipboard, .frontmostChanged:
-                self?.showNotice("Copied — press ⌘V to paste", for: 3.0, sound: nil)
+                self?.showNotice("Copied — press ⌘V to paste", for: 3.0)
             case .blockedSecureField:
-                self?.showNotice("Secure input is on — can't paste here", for: 3.0, sound: nil)
+                self?.showNotice("Secure input is on — can't paste here", for: 3.0)
             }
         }
     }
@@ -521,7 +502,7 @@ final class DictationController {
             .compactMap { $0 }
             .receive(on: DispatchQueue.main)
             .sink { [weak self] hint in
-                self?.showNotice(hint, for: 3.0, sound: nil)
+                self?.showNotice(hint, for: 3.0)
             }
             .store(in: &cancellables)
 
@@ -596,21 +577,16 @@ final class DictationController {
             correctionDeferral = nil
             correctionHoldUntil = .distantPast
             sessionStartedAt = Date()
-            earcons.play(.start)
             hud.repositionToActiveScreen() // follow the dictation display (audit L14)
             setPill(.listening(locked: false))
             startElapsedTimer()
             onStatusItemState?(.listening)
 
         case .recording(let locked):
-            if case .recording(false) = previousState, locked {
-                earcons.play(.lock)
-            }
             setPill(.listening(locked: locked))
             onStatusItemState?(.listening)
 
         case .finalizing:
-            earcons.play(.stop)
             stopElapsedTimer()
             setPill(.processing)
             armSlowTimer()
@@ -643,16 +619,11 @@ final class DictationController {
             clearSlowTimer()
             stopElapsedTimer()
             onStatusItemState?(.idle)
-            // Short accidental taps stay silent; deliberate cancels get the soft damp.
-            if let startedAt = sessionStartedAt, Date().timeIntervalSince(startedAt) > 0.5 {
-                earcons.play(.cancel)
-            }
-            setPill(.idleDot)
+            setPill(.hidden)
 
         case .failed(let failure):
             clearSlowTimer()
             stopElapsedTimer()
-            earcons.play(.error)
             // Key/permission problems persist beyond the toast — the menu bar
             // icon carries the attention state until resolved (audit L12).
             onStatusItemState?(failure == .auth || failure == .modelAccess ? .attention : .idle)
@@ -663,33 +634,27 @@ final class DictationController {
     private func handleOutcome(_ outcome: DictationOutcome) {
         switch outcome {
         case .inserted:
-            earcons.play(.success)
             let words = coordinator.lastResult.map { $0.split(separator: " ").count }
             setPill(.success(words: words))
             dismissAfter(0.7)
         case .copiedToClipboard:
-            earcons.play(.success)
-            showNotice("Copied — press ⌘V to paste", for: 4.0, sound: nil)
+            showNotice("Copied — press ⌘V to paste", for: 4.0)
         case .awaitingChip:
-            showNotice("You switched apps — press ⌘V to paste", for: 5.0, sound: nil)
+            showNotice("You switched apps — press ⌘V to paste", for: 5.0)
         case .heldForSecureField:
-            showNotice("Secure input is on — saved to History", for: 4.0, sound: nil)
+            showNotice("Secure input is on — saved to History", for: 4.0)
         case .queuedForRetry:
-            showNotice("You're offline — saved to History", for: 4.0, sound: nil)
+            showNotice("You're offline — saved to History", for: 4.0)
         case .silent:
             consecutiveSilentSessions += 1
             if AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
-                showNotice("Microphone access is off — re-enable it in System Settings → Privacy & Security", for: 5.0, sound: nil)
+                showNotice("Microphone access is off — re-enable it in System Settings → Privacy & Security", for: 5.0)
                 onStatusItemState?(.attention)
-            } else if coordinator.lastSilenceReason == .tooNoisy {
-                // A loud room with nothing above it. The recording is kept, so say
-                // where it went — this is the one no-speech case with a Retry.
-                showNotice("Too noisy to make out speech — saved to History", for: 4.0, sound: nil)
             } else if consecutiveSilentSessions >= 2 {
                 // Twice in a row is a muted/zero-volume mic, not a quiet user.
-                showNotice("Didn't catch any speech — check your mic's input volume in System Settings", for: 5.0, sound: nil)
+                showNotice("Didn't catch any speech — check your mic's input volume in System Settings", for: 5.0)
             } else {
-                showNotice("Didn't catch any speech", for: 2.0, sound: nil)
+                showNotice("Didn't catch any speech", for: 2.0)
             }
         }
         if case .silent = outcome {} else {
@@ -704,8 +669,7 @@ final class DictationController {
     // MARK: - Pill helpers
 
     private func setPill(_ state: PillState) {
-        // "Only while dictating" preference: the resting dot becomes nothing.
-        if case .idleDot = state, !SettingsStore().showIdleIndicator {
+        if case .idleDot = state {
             hud.model.state = .hidden
         } else {
             hud.model.state = state
@@ -715,17 +679,16 @@ final class DictationController {
         }
     }
 
-    /// Notices about BACKGROUND events (retry drain, recovery, auto-degrade)
-    /// must never hijack a live session's pill — they wait for it to end.
-    /// Session-critical notices (cap warning, device change) still interrupt.
-    private var pendingNotice: (message: String, seconds: TimeInterval, sound: EarconPlayer.Earcon?)?
+    /// Notices about BACKGROUND events (retry drain, recovery) must never hijack
+    /// a live session's pill — they wait for it to end.
+    private var pendingNotice: (message: String, seconds: TimeInterval)?
 
-    private func showBackgroundNotice(_ message: String, for seconds: TimeInterval, sound: EarconPlayer.Earcon?) {
+    private func showBackgroundNotice(_ message: String, for seconds: TimeInterval) {
         switch coordinator.state {
         case .idle, .done, .cancelled, .failed:
-            showNotice(message, for: seconds, sound: sound)
+            showNotice(message, for: seconds)
         default:
-            pendingNotice = (message, seconds, sound)
+            pendingNotice = (message, seconds)
         }
     }
 
@@ -738,7 +701,7 @@ final class DictationController {
             guard let self else { return }
             switch self.coordinator.state {
             case .idle, .done, .cancelled, .failed:
-                self.showNotice(notice.message, for: notice.seconds, sound: notice.sound)
+                self.showNotice(notice.message, for: notice.seconds)
             default:
                 // A new session started — re-queue for its end.
                 self.pendingNotice = self.pendingNotice ?? notice
@@ -746,10 +709,7 @@ final class DictationController {
         }
     }
 
-    private func showNotice(_ message: String, for seconds: TimeInterval, sound: EarconPlayer.Earcon?) {
-        if let sound {
-            earcons.play(sound)
-        }
+    private func showNotice(_ message: String, for seconds: TimeInterval) {
         setPill(.notice(message))
         dismissAfter(seconds)
     }

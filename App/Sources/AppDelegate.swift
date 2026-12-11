@@ -127,13 +127,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "dictionary": self?.dictationController?.openDictionary()
             case "onboarding":
                 self?.dictationController?.presentOnboardingManually()
-                if let section, let index = Int(section) {
-                    // A freshly created window hasn't subscribed yet — give the
-                    // flow view one beat before the jump (automation hook).
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                        NotificationCenter.default.post(name: .onboardingJumpToScreen, object: index)
-                    }
-                }
             case "start-hands-free": self?.dictationController?.startHandsFree()
             case "stop": self?.dictationController?.coordinator.handle(.finalize)
             #if DEBUG
@@ -155,11 +148,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static func applyDebugSetting(key: String, value: Bool) {
         let settings = SettingsStore()
         switch key {
-        case "showIdleIndicator": settings.setShowIdleIndicator(value)
-        case "soundsEnabled": settings.setSoundsEnabled(value)
-        case "doubleTapLock": settings.setDoubleTapLock(value)
-        case "experimentalNoiseHandling": settings.setExperimentalNoiseHandling(value)
         case "smartTranscription": settings.setSmartTranscription(value)
+        case "liveTranscription": settings.setLiveTranscription(value)
         default: Log.session.warning("debug set: unknown key \(key, privacy: .public)")
         }
     }

@@ -73,35 +73,6 @@ public struct SettingsStore: Sendable {
         return config
     }
 
-    /// Double-tap the dictation key to lock hands-free. OFF by default: firm taps
-    /// routinely exceed the hold threshold, misreading tap-tap as hold→finalize
-    /// (dogfood). The timing-free gesture is Space-while-holding.
-    public var doubleTapLockEnabled: Bool {
-        Self.defaults.object(forKey: "doubleTapLock") as? Bool ?? false
-    }
-
-    public func setDoubleTapLock(_ enabled: Bool) {
-        Self.set(enabled, forKey: "doubleTapLock")
-    }
-
-    /// Show the resting dot at the bottom of the screen when idle. Off = the pill
-    /// only appears while dictating.
-    public var showIdleIndicator: Bool {
-        Self.defaults.object(forKey: "showIdleIndicator") as? Bool ?? true
-    }
-
-    public func setShowIdleIndicator(_ show: Bool) {
-        Self.set(show, forKey: "showIdleIndicator")
-    }
-
-    public var soundsEnabled: Bool {
-        Self.defaults.object(forKey: "soundsEnabled") as? Bool ?? true
-    }
-
-    public func setSoundsEnabled(_ enabled: Bool) {
-        Self.set(enabled, forKey: "soundsEnabled")
-    }
-
     public var hotkeyKey: HotkeyKey {
         (Self.defaults.string(forKey: "hotkeyKey")).flatMap(HotkeyKey.init(rawValue:)) ?? .fn
     }
@@ -119,22 +90,6 @@ public struct SettingsStore: Sendable {
 
     public func setHotkeyKey(_ key: HotkeyKey) {
         Self.set(key.rawValue, forKey: "hotkeyKey")
-    }
-
-    /// Experimental: judge speech RELATIVE to the room instead of against fixed
-    /// thresholds that assume a quiet one, and (once probed) let macOS suppress
-    /// background voices. Off by default until dogfood data earns the flip.
-    ///
-    /// One key gates every behaviour in the noise work, so there is exactly one
-    /// thing to turn on, one thing to turn off, and one thing to flip when the
-    /// numbers are in. The measurements it would act on are recorded either way —
-    /// `NoiseFloorEstimator` runs unconditionally.
-    public var experimentalNoiseHandling: Bool {
-        Self.defaults.bool(forKey: "experimentalNoiseHandling")
-    }
-
-    public func setExperimentalNoiseHandling(_ enabled: Bool) {
-        Self.set(enabled, forKey: "experimentalNoiseHandling")
     }
 
     /// Stream audio to the Live API over a WebSocket and show words as they are

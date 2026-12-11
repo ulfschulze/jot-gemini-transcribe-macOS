@@ -22,9 +22,7 @@ final class SettingsLiveUpdateTests: XCTestCase {
     private let settings = SettingsStore()
 
     override func tearDown() {
-        for key in ["showIdleIndicator", "soundsEnabled", "doubleTapLock",
-                    "experimentalNoiseHandling", "smartTranscription",
-                    "transcribeModelOverride", "liveModelOverride"] {
+        for key in ["smartTranscription", "transcribeModelOverride", "liveModelOverride", "hotkeyKey", "audioRetentionDays"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
         LiveStats().reset()
@@ -45,13 +43,9 @@ final class SettingsLiveUpdateTests: XCTestCase {
     }
 
     func testEverySetterPostsItsKey() {
-        expectChange(forKey: "showIdleIndicator") { settings.setShowIdleIndicator(false) }
-        expectChange(forKey: "soundsEnabled") { settings.setSoundsEnabled(false) }
         expectChange(forKey: "smartTranscription") { settings.setSmartTranscription(false) }
-        expectChange(forKey: "doubleTapLock") { settings.setDoubleTapLock(true) }
         expectChange(forKey: "hotkeyKey") { settings.setHotkeyKey(.fn) }
         expectChange(forKey: "audioRetentionDays") { settings.setAudioRetentionDays(7) }
-        expectChange(forKey: "experimentalNoiseHandling") { settings.setExperimentalNoiseHandling(true) }
         expectChange(forKey: "liveModelOverride") { settings.setLiveModelOverride("gemini-transcribe-live-1") }
     }
 

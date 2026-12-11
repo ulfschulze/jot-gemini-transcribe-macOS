@@ -252,8 +252,6 @@ struct HistoryPane: View {
                 : "Cancelled recording — audio deleted by your retention setting"
         case .failed where record.errorCode == "audio_purged":
             return "Audio was deleted by your retention setting"
-        case .failed where record.errorCode == "tooNoisy":
-            return "Too noisy — no speech heard"
         case .failed where record.errorCode == "bad_request": return "Couldn't process this one"
         case .failed where record.errorCode == "model": return "Model not available to your key — see Settings → Advanced"
         case .failed: return "Transcription failed"

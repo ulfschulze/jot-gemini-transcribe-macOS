@@ -32,6 +32,7 @@ jobs:
       - name: Generate project
         run: xcodegen generate
       - name: Build app (unsigned)
+        shell: bash
         run: |
           xcodebuild build \
             -project Jot.xcodeproj \
